@@ -323,8 +323,11 @@ export class GameRuntime {
     this.renderer.joy.active = false;
     this.renderer.cam.mapPanning = false;
     const pl = this.engine.getPlayer();
-    if (pl && this.engine.mode === 'PLAYING') {
-      this.engine.dispatch(pl.id, { type: 'moveVec', dx: 0, dy: 0 });
+    if (pl) {
+      this.engine.dispatch(pl.id, { type: 'setManualFireHeld', held: false });
+      if (this.engine.mode === 'PLAYING') {
+        this.engine.dispatch(pl.id, { type: 'moveVec', dx: 0, dy: 0 });
+      }
     }
   }
 
@@ -357,6 +360,9 @@ export class GameRuntime {
           this.dispatchPlayer({ type: 'dodge' });
         } else if (e.code === 'KeyF') {
           e.preventDefault();
+          if (!this.engine.playerAutoFire) {
+            this.dispatchPlayer({ type: 'setManualFireHeld', held: true });
+          }
           this.dispatchPlayer({ type: 'fireShotgun' });
         }
       }
@@ -365,6 +371,9 @@ export class GameRuntime {
 
   private readonly onKeyUp = (e: KeyboardEvent) => {
     this.keys.delete(e.code);
+    if (e.code === 'KeyF' && this.engine.mode === 'PLAYING') {
+      this.dispatchPlayer({ type: 'setManualFireHeld', held: false });
+    }
   };
 
   private readonly onWindowBlur = () => {
@@ -399,6 +408,11 @@ export class GameRuntime {
       this.renderer.cam.mapPanning = false;
       this.renderer.joy.active = false;
       this.pointerMoved = true;
+      return;
+    }
+
+    // Preserve an active steering pointer so stray multi-touch taps never hijack or freeze movement
+    if (!this.renderer.cam.scoutMode && this.pointerId !== null) {
       return;
     }
 

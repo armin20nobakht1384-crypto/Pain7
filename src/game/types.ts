@@ -585,6 +585,8 @@ export type GameCommand =
   | { type: 'selectMonsterEvo'; evoId: MonsterEvoId }
   | { type: 'selectContract'; contractId: string | null }
   | { type: 'dodge' }
+  | { type: 'setFireMode'; autoFire: boolean }
+  | { type: 'setManualFireHeld'; held: boolean }
   | {
       type: 'botMood';
       mood: BotMood;
@@ -732,6 +734,7 @@ export interface SurvivorHudData {
   dodgeActive: boolean;
   perfectBuffT: number;
   incomingThreat: boolean;
+  autoFire: boolean;
 }
 
 export interface MonsterHudData {

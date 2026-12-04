@@ -455,6 +455,11 @@ export function GameHud({
   const [bmPayCurrency, setBmPayCurrency] = useState<BlackMarketCurrency>('cash');
   const prevTelegraphIdRef = useRef<string | null>(null);
   const prevSirenCountRef = useRef<number>(0);
+  const firePointerIdRef = useRef<number | null>(null);
+  const fireHandledPointerRef = useRef<boolean>(false);
+  const dodgeHandledPointerRef = useRef<boolean>(false);
+  const fireModeHandledPointerRef = useRef<boolean>(false);
+  const [isFireHeld, setIsFireHeld] = useState<boolean>(false);
 
   if (drawerKey !== prevDrawerKeyRef.current) {
     prevDrawerKeyRef.current = drawerKey;
@@ -481,6 +486,30 @@ export function GameHud({
     }
     prevSirenCountRef.current = sirenCount;
   }, [sirenCount, muted]);
+
+  const survAlive = Boolean(hud.survivor?.alive);
+  const survAutoFire = hud.survivor?.autoFire ?? true;
+  const survHasManualWeapon = Boolean(
+    hud.survivor && (hud.survivor.gunLv > 0 || (hud.survivor.inWoods && !hud.survivor.inOwnRoom)),
+  );
+  useEffect(() => {
+    if (survAutoFire || !survAlive || !survHasManualWeapon) {
+      if (firePointerIdRef.current !== null || isFireHeld) {
+        firePointerIdRef.current = null;
+        setIsFireHeld(false);
+        onDispatch({ type: 'setManualFireHeld', held: false });
+      }
+    }
+  }, [survAutoFire, survAlive, survHasManualWeapon, isFireHeld, onDispatch]);
+
+  useEffect(() => {
+    return () => {
+      if (firePointerIdRef.current !== null) {
+        firePointerIdRef.current = null;
+        onDispatch({ type: 'setManualFireHeld', held: false });
+      }
+    };
+  }, [onDispatch]);
 
   const isDrawerGuarded = () =>
     drawerOpenedAtRef.current > 0 &&
@@ -543,12 +572,11 @@ export function GameHud({
   const canEmergencyRepair = Boolean(
     showEmergencyRepair && surv && surv.repairCd <= 0 && !surv.repairActive,
   );
-  const showShotgunFire = Boolean(
-    surv &&
-      surv.gunLv > 0 &&
-      ((hud.phase === 'NIGHT' && surv.inOwnRoom) || (surv.inWoods && !surv.inOwnRoom)),
+  const isAutoFire = surv?.autoFire ?? true;
+  const hasManualWeapon = Boolean(
+    surv && (surv.gunLv > 0 || (surv.inWoods && !surv.inOwnRoom)),
   );
-  const canFireShotgun = Boolean(showShotgunFire && surv && surv.shotgunCd <= 0);
+  const canFireShotgun = Boolean(surv && surv.alive && !isAutoFire && hasManualWeapon && surv.shotgunCd <= 0);
   const canUpgradeBed = Boolean(
     surv && surv.roomId !== null && surv.bedCost !== null && surv.cash >= surv.bedCost,
   );
@@ -1735,129 +1763,276 @@ export function GameHud({
           </div>
         )}
 
-        {/* ACTIVE COMBAT ACTIONS: ENLARGED, ERGONOMICALLY REPOSITIONED DODGE (+40px up, +30px left) + SHOTGUN */}
+        {/* LEFT-HAND ERGONOMIC COMBAT CLUSTER (DODGE + AUTO/MANUAL TOGGLE + MANUAL FIRE) */}
         {surv && surv.alive && (
-          <div className="pointer-events-none flex items-end justify-end gap-3 mb-[40px] mr-[30px]">
-            {showShotgunFire && (
-              <button
-                type="button"
-                tabIndex={-1}
-                data-testid="shotgun-fire-btn"
-                disabled={!canFireShotgun}
-                onClick={(e) => {
-                  onDispatch({ type: 'fireShotgun' });
-                  e.currentTarget.blur();
-                }}
-                className={`pointer-events-auto flex items-center gap-2 px-3.5 py-2 rounded-xl border-2 transition-transform shadow-[0_6px_18px_rgba(0,0,0,0.72)] ${
-                  canFireShotgun && surv.perfectBuffT > 0
-                    ? 'bg-[#0369a1] hover:bg-[#0284c7] border-sky-300 text-white cursor-pointer active:scale-95 shadow-[0_0_22px_rgba(56,189,248,0.72)]'
-                    : canFireShotgun && (surv.monsterNearDoor || surv.zombieInRange)
-                      ? 'bg-[#b91538] hover:bg-[#d61a43] border-amber-300 text-white cursor-pointer active:scale-95 shadow-[0_0_20px_rgba(245,158,11,0.55)]'
-                      : canFireShotgun
-                        ? 'bg-[#2a1708]/95 border-amber-400/75 text-amber-100 cursor-pointer active:scale-95'
-                        : 'bg-[#090d16]/90 border-white/12 text-slate-400 opacity-70 cursor-not-allowed'
+          <div
+            data-testid="left-combat-cluster"
+            className="pointer-events-none self-start flex flex-col items-start gap-2 mb-[14px] ml-0.5"
+          >
+            {/* Compact Crisp AUTO / MANUAL Fire Mode Toggle Pill */}
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="fire-mode-toggle-btn"
+              aria-label={
+                isAutoFire
+                  ? 'Fire Mode: Auto. Tap to switch to Manual'
+                  : 'Fire Mode: Manual. Tap to switch to Auto'
+              }
+              aria-pressed={!isAutoFire}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                fireModeHandledPointerRef.current = true;
+                onDispatch({ type: 'setFireMode', autoFire: !isAutoFire });
+              }}
+              onPointerUp={(e) => e.stopPropagation()}
+              onPointerCancel={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!fireModeHandledPointerRef.current) {
+                  onDispatch({ type: 'setFireMode', autoFire: !isAutoFire });
+                }
+                fireModeHandledPointerRef.current = false;
+                e.currentTarget.blur();
+              }}
+              onContextMenu={(e) => e.preventDefault()}
+              className="pointer-events-auto touch-none select-none inline-flex items-center gap-0.5 p-0.5 rounded-full bg-[#090d16]/94 border border-white/18 shadow-[0_4px_14px_rgba(0,0,0,0.68)] cursor-pointer active:scale-95 transition-transform"
+            >
+              <span
+                className={`px-2 py-0.5 rounded-full text-[9px] font-black tracking-wider leading-none transition-colors ${
+                  isAutoFire
+                    ? 'bg-sky-500/30 border border-sky-400/75 text-sky-200 shadow-[0_0_10px_rgba(56,189,248,0.35)]'
+                    : 'border border-transparent text-slate-400'
                 }`}
               >
-                <CrosshairIcon className="w-4 h-4 text-amber-300 shrink-0" />
-                <div className="flex flex-col items-start leading-tight">
-                  <span className="text-[10.5px] font-black tracking-wider whitespace-nowrap">
-                    {surv.perfectBuffT > 0 ? 'COUNTER SHOT' : 'FIRE SHOTGUN'}
-                  </span>
-                  <span className="text-[9px] font-bold font-mono-num text-amber-200/90 whitespace-nowrap">
-                    {surv.shotgunCd > 0
-                      ? `RELOAD ${surv.shotgunCd.toFixed(1)}s`
-                      : surv.perfectBuffT > 0
-                        ? '+65% CRIT READY!'
-                        : surv.zombieInRange
-                          ? 'ZOMBIE IN RANGE!'
-                          : surv.monsterNearDoor
-                            ? 'IN RANGE!'
-                            : 'AUTO / TAP'}
-                  </span>
-                </div>
-              </button>
-            )}
+                AUTO
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[9px] font-black tracking-wider leading-none transition-colors ${
+                  !isAutoFire
+                    ? 'bg-amber-500/30 border border-amber-400/80 text-amber-200 shadow-[0_0_10px_rgba(245,158,11,0.35)]'
+                    : 'border border-transparent text-slate-400'
+                }`}
+              >
+                MANUAL
+              </span>
+            </button>
 
-            {/* Ergonomic Circular Timed Dodge Button (+30% larger: 70x70px, shifted 40px up & 30px left) */}
-            {(() => {
-              const cd = surv.dodgeCd ?? 0;
-              const maxCd = Math.max(0.1, surv.dodgeMaxCd || 1.8);
-              const ready = cd <= 0.02;
-              const pct = ready ? 1 : Math.max(0, 1 - cd / maxCd);
-              const circ = 2 * Math.PI * 28;
-              const threatPulse = ready && surv.incomingThreat;
-              const counterActive = surv.perfectBuffT > 0;
-              return (
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  data-testid="survivor-dodge-btn"
-                  aria-label="Dodge Dash"
-                  disabled={!ready}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    if (ready) onDispatch({ type: 'dodge' });
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    e.currentTarget.blur();
-                  }}
-                  className={`pointer-events-auto relative w-[70px] h-[70px] rounded-full border-2 flex flex-col items-center justify-center transition-transform shrink-0 shadow-[0_10px_24px_rgba(0,0,0,0.78)] ${
-                    threatPulse
-                      ? 'bg-[#0c4a6e] border-amber-300 text-white cursor-pointer active:scale-90 animate-pulse shadow-[0_0_26px_rgba(251,191,36,0.78)]'
-                      : counterActive && ready
-                        ? 'bg-[#075985] border-sky-300 text-white cursor-pointer active:scale-90 shadow-[0_0_22px_rgba(56,189,248,0.68)]'
-                        : ready
-                          ? 'bg-[#0b192c]/95 hover:bg-[#0e2642] border-sky-400/85 text-sky-100 cursor-pointer active:scale-90'
-                          : 'bg-[#090d16]/88 border-white/15 text-slate-400 opacity-75 cursor-not-allowed'
-                  }`}
-                >
-                  <svg
-                    viewBox="0 0 64 64"
-                    className="pointer-events-none absolute inset-0 w-full h-full -rotate-90"
-                    aria-hidden="true"
+            <div className="pointer-events-none flex items-center gap-3">
+              {/* Ergonomic Circular Timed Dodge Button (70x70px on Lower-Left) */}
+              {(() => {
+                const cd = surv.dodgeCd ?? 0;
+                const maxCd = Math.max(0.1, surv.dodgeMaxCd || 1.8);
+                const ready = cd <= 0.02;
+                const pct = ready ? 1 : Math.max(0, 1 - cd / maxCd);
+                const circ = 2 * Math.PI * 28;
+                const threatPulse = ready && surv.incomingThreat;
+                const counterActive = surv.perfectBuffT > 0;
+                return (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="survivor-dodge-btn"
+                    aria-label="Dodge Dash"
+                    disabled={!ready}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      dodgeHandledPointerRef.current = true;
+                      if (ready) onDispatch({ type: 'dodge' });
+                    }}
+                    onPointerUp={(e) => e.stopPropagation()}
+                    onPointerCancel={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!dodgeHandledPointerRef.current && ready) {
+                        onDispatch({ type: 'dodge' });
+                      }
+                      dodgeHandledPointerRef.current = false;
+                      e.currentTarget.blur();
+                    }}
+                    onContextMenu={(e) => e.preventDefault()}
+                    className={`pointer-events-auto touch-none select-none relative w-[70px] h-[70px] rounded-full border-2 flex flex-col items-center justify-center transition-transform shrink-0 shadow-[0_10px_24px_rgba(0,0,0,0.78)] ${
+                      threatPulse
+                        ? 'bg-[#0c4a6e] border-amber-300 text-white cursor-pointer active:scale-90 animate-pulse shadow-[0_0_26px_rgba(251,191,36,0.78)]'
+                        : counterActive && ready
+                          ? 'bg-[#075985] border-sky-300 text-white cursor-pointer active:scale-90 shadow-[0_0_22px_rgba(56,189,248,0.68)]'
+                          : ready
+                            ? 'bg-[#0b192c]/95 hover:bg-[#0e2642] border-sky-400/85 text-sky-100 cursor-pointer active:scale-90'
+                            : 'bg-[#090d16]/88 border-white/15 text-slate-400 opacity-75 cursor-not-allowed'
+                    }`}
                   >
-                    <circle
-                      cx="32"
-                      cy="32"
-                      r="28"
+                    <svg
+                      viewBox="0 0 64 64"
+                      className="pointer-events-none absolute inset-0 w-full h-full -rotate-90"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="28"
+                        fill="none"
+                        stroke="rgba(255,255,255,0.12)"
+                        strokeWidth="3.5"
+                      />
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="28"
+                        fill="none"
+                        stroke={threatPulse ? '#fde047' : '#38bdf8'}
+                        strokeWidth="3.5"
+                        strokeDasharray={circ}
+                        strokeDashoffset={circ * (1 - pct)}
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                    <svg
+                      viewBox="0 0 24 24"
                       fill="none"
-                      stroke="rgba(255,255,255,0.12)"
-                      strokeWidth="3.5"
-                    />
-                    <circle
-                      cx="32"
-                      cy="32"
-                      r="28"
-                      fill="none"
-                      stroke={threatPulse ? '#fde047' : '#38bdf8'}
-                      strokeWidth="3.5"
-                      strokeDasharray={circ}
-                      strokeDashoffset={circ * (1 - pct)}
+                      stroke="currentColor"
+                      strokeWidth="2.4"
                       strokeLinecap="round"
-                    />
-                  </svg>
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.4"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className={`w-5 h-5 ${threatPulse ? 'text-amber-300' : 'text-sky-300'}`}
-                    aria-hidden="true"
-                  >
-                    <path d="M5 12h11" />
-                    <path d="M12 6l6 6-6 6" />
-                    <path d="M3 8h4" />
-                    <path d="M3 16h4" />
-                  </svg>
-                  <span className="text-[9px] font-black tracking-[0.08em] leading-none mt-0.5 font-mono-num">
-                    {ready ? (threatPulse ? 'DODGE!' : 'DODGE') : `${cd.toFixed(1)}s`}
-                  </span>
-                </button>
-              );
-            })()}
+                      strokeLinejoin="round"
+                      className={`w-5 h-5 ${threatPulse ? 'text-amber-300' : 'text-sky-300'}`}
+                      aria-hidden="true"
+                    >
+                      <path d="M5 12h11" />
+                      <path d="M12 6l6 6-6 6" />
+                      <path d="M3 8h4" />
+                      <path d="M3 16h4" />
+                    </svg>
+                    <span className="text-[9px] font-black tracking-[0.08em] leading-none mt-0.5 font-mono-num">
+                      {ready ? (threatPulse ? 'DODGE!' : 'DODGE') : `${cd.toFixed(1)}s`}
+                    </span>
+                  </button>
+                );
+              })()}
+
+              {/* Prominent Manual FIRE Button (Only visible in MANUAL mode, paired ergonomically next to DODGE) */}
+              {!isAutoFire &&
+                (() => {
+                  const cd = surv.shotgunCd ?? 0;
+                  const maxCd = Math.max(0.1, Config.SHOTGUN_CD);
+                  const ready = hasManualWeapon && cd <= 0.02;
+                  const pct = !hasManualWeapon ? 0 : ready ? 1 : Math.max(0, 1 - cd / maxCd);
+                  const circ = 2 * Math.PI * 28;
+                  const targetLock = hasManualWeapon && (surv.monsterNearDoor || surv.zombieInRange);
+                  const counterActive = surv.perfectBuffT > 0;
+                  const releaseHold = (e: React.PointerEvent<HTMLButtonElement>) => {
+                    e.stopPropagation();
+                    if (firePointerIdRef.current !== e.pointerId) return;
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    firePointerIdRef.current = null;
+                    setIsFireHeld(false);
+                    onDispatch({ type: 'setManualFireHeld', held: false });
+                  };
+                  return (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      data-testid="shotgun-fire-btn"
+                      aria-label="Manual Fire Weapon"
+                      disabled={!hasManualWeapon}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        fireHandledPointerRef.current = true;
+                        if (!hasManualWeapon) return;
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        firePointerIdRef.current = e.pointerId;
+                        setIsFireHeld(true);
+                        onDispatch({ type: 'setManualFireHeld', held: true });
+                        onDispatch({ type: 'fireShotgun' });
+                      }}
+                      onPointerUp={releaseHold}
+                      onPointerCancel={releaseHold}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!fireHandledPointerRef.current && hasManualWeapon) {
+                          onDispatch({ type: 'fireShotgun' });
+                        }
+                        fireHandledPointerRef.current = false;
+                        e.currentTarget.blur();
+                      }}
+                      onContextMenu={(e) => e.preventDefault()}
+                      className={`pointer-events-auto touch-none select-none relative w-[70px] h-[70px] rounded-full border-2 flex flex-col items-center justify-center transition-transform shrink-0 shadow-[0_10px_24px_rgba(0,0,0,0.78)] ${
+                        !hasManualWeapon
+                          ? 'bg-[#090d16]/88 border-white/15 text-slate-400 opacity-65 cursor-not-allowed'
+                          : counterActive
+                            ? `bg-[#0369a1] border-sky-300 text-white cursor-pointer shadow-[0_0_24px_rgba(56,189,248,0.72)] ${
+                                isFireHeld ? 'scale-90' : 'active:scale-90'
+                              }`
+                            : targetLock
+                              ? `bg-[#9f1239] border-amber-300 text-white cursor-pointer shadow-[0_0_22px_rgba(245,158,11,0.62)] ${
+                                  isFireHeld ? 'scale-90' : 'active:scale-90'
+                                }`
+                              : canFireShotgun
+                                ? `bg-[#2b1407]/95 hover:bg-[#3f1c08] border-amber-400/90 text-amber-100 cursor-pointer shadow-[0_0_16px_rgba(245,158,11,0.32)] ${
+                                    isFireHeld ? 'scale-90' : 'active:scale-90'
+                                  }`
+                                : `bg-[#161215]/92 border-amber-500/40 text-amber-200/80 cursor-pointer ${
+                                    isFireHeld ? 'scale-92' : ''
+                                  }`
+                      }`}
+                    >
+                      <svg
+                        viewBox="0 0 64 64"
+                        className="pointer-events-none absolute inset-0 w-full h-full -rotate-90"
+                        aria-hidden="true"
+                      >
+                        <circle
+                          cx="32"
+                          cy="32"
+                          r="28"
+                          fill="none"
+                          stroke="rgba(255,255,255,0.12)"
+                          strokeWidth="3.5"
+                        />
+                        <circle
+                          cx="32"
+                          cy="32"
+                          r="28"
+                          fill="none"
+                          stroke={
+                            !hasManualWeapon
+                              ? '#64748b'
+                              : counterActive
+                                ? '#38bdf8'
+                                : targetLock
+                                  ? '#fbbf24'
+                                  : '#f59e0b'
+                          }
+                          strokeWidth="3.5"
+                          strokeDasharray={circ}
+                          strokeDashoffset={circ * (1 - pct)}
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                      <CrosshairIcon
+                        className={`w-5 h-5 ${
+                          !hasManualWeapon
+                            ? 'text-slate-400'
+                            : counterActive
+                              ? 'text-sky-200'
+                              : targetLock
+                                ? 'text-amber-300'
+                                : 'text-amber-400'
+                        }`}
+                      />
+                      <span className="text-[9px] font-black tracking-[0.08em] leading-none mt-0.5 font-mono-num">
+                        {!hasManualWeapon
+                          ? 'NO GUN'
+                          : cd > 0.02
+                            ? `${cd.toFixed(1)}s`
+                            : counterActive
+                              ? 'CRIT!'
+                              : 'FIRE'}
+                      </span>
+                    </button>
+                  );
+                })()}
+            </div>
           </div>
         )}
 

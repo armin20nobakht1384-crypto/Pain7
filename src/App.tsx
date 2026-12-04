@@ -930,7 +930,7 @@ export default function App() {
             <div
               data-testid="active-contract-tag"
               style={{ borderColor: `${rarity.accentColor}88` }}
-              className="pointer-events-none absolute bottom-[76px] left-2.5 z-10 flex items-center gap-1.5 rounded-lg border bg-[#090d16]/90 px-2 py-1 text-[10px] font-extrabold tracking-wide text-slate-100 shadow-md"
+              className="pointer-events-none absolute bottom-[206px] left-2.5 z-10 flex items-center gap-1.5 rounded-lg border bg-[#090d16]/90 px-2 py-1 text-[10px] font-extrabold tracking-wide text-slate-100 shadow-md"
             >
               <span
                 style={{ backgroundColor: rarity.accentColor }}

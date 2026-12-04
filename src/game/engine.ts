@@ -152,10 +152,10 @@ const ZOMBIE_STRIKE_DUR = 0.16;
 const ZOMBIE_RECOVER_DUR = 0.28;
 const ZOMBIE_SMASH_RANGE = 44;
 const TURRET_LOCK_DURATION = 0.32; // Visible lock-on telegraph before firing
-const TURRET_RANGE_MULT = 0.54;
-const TURRET_DOOR_PORCH_DEPTH = 62; // Tight exterior porch outside room's own door
-const TURRET_DOOR_PORCH_HALF_W = 54; // Lateral door-frame envelope
-const TURRET_HALLWAY_HALF_MARGIN = 22; // Strict corridor centerline guard
+const TURRET_DOOR_PORCH_DEPTH = 96; // Exterior doorway porch covering full door-attack reach (strictly before corridor centerline)
+const TURRET_DOOR_PORCH_HALF_W = 94; // Lateral door-frame envelope covering angled corner door attackers
+const TURRET_HALLWAY_HALF_MARGIN = 4; // Strict corridor centerline guard preventing cross-hallway sniping
+const TURRET_DOOR_BOX_REACH = 80; // Max door-AABB distance for exterior door defenders (exceeds 74px monster & 54px zombie attack reach)
 const BOT_AIM_JITTER_THREAT = 0.28;
 const BOT_AIM_JITTER_CRATE = 0.14;
 
@@ -427,6 +427,8 @@ export class GameEngine implements WorldView {
   lastNoiseAlert: { x: number; y: number; timer: number } | null = null;
   selectedDrawerTarget: DrawerTarget | null = null;
   previewBuildKind: BuildingKind | null = null;
+  playerAutoFire = true;
+  manualFireHeld = false;
 
   rooms: Room[] = [];
   survivors: Survivor[] = [];
@@ -785,6 +787,8 @@ export class GameEngine implements WorldView {
     this.lastNoiseAlert = null;
     this.selectedDrawerTarget = null;
     this.previewBuildKind = null;
+    this.playerAutoFire = true;
+    this.manualFireHeld = false;
 
     this.rooms = this.createRooms();
     this.woodsTrees = this.createWoodsTrees();
@@ -1803,6 +1807,7 @@ export class GameEngine implements WorldView {
   }
 
   pause(): void {
+    this.manualFireHeld = false;
     if (this.mode === 'PLAYING') {
       this.mode = 'PAUSED';
       this.audio.setPaused(true);
@@ -1957,6 +1962,17 @@ export class GameEngine implements WorldView {
    * Standardized Decoupled Command Bus (Bot & WebSocket-ready).
    */
   dispatch(actorId: string, cmd: GameCommand): void {
+    if (cmd.type === 'setManualFireHeld') {
+      this.manualFireHeld = cmd.held && this.mode === 'PLAYING' && !this.playerAutoFire;
+      return;
+    }
+    if (cmd.type === 'setFireMode') {
+      this.playerAutoFire = cmd.autoFire;
+      if (cmd.autoFire) {
+        this.manualFireHeld = false;
+      }
+      return;
+    }
     if (this.mode !== 'PLAYING') return;
     if (this.monster && this.monster.id === actorId) {
       this.monsterCmd(cmd);
@@ -2385,6 +2401,7 @@ export class GameEngine implements WorldView {
             dodgeActive: (pSurv.dodgeT ?? 0) > 0,
             perfectBuffT: Math.max(0, Number((pSurv.perfectBuffT ?? 0).toFixed(2))),
             incomingThreat: survivorIncomingThreat,
+            autoFire: this.playerAutoFire,
           }
         : null,
       monster:
@@ -2706,9 +2723,7 @@ export class GameEngine implements WorldView {
         break;
       }
       case 'fireShotgun': {
-        if (!this.tryFireShotgun(s, true) && s.gunLv === 0 && !this.inOwnRoom(s) && isPointInForest(s.x, s.y)) {
-          this.tryFireStandardCrateShot(s, true);
-        }
+        this.firePlayerManualShot(s);
         break;
       }
       case 'dodge': {
@@ -2828,7 +2843,7 @@ export class GameEngine implements WorldView {
     if (dist <= 6) return true;
     const steps = Math.max(4, Math.ceil(dist / 16));
     const T = Config.TILE;
-    for (let s = 1; s < steps; s++) {
+    for (let s = 1; s <= steps; s++) {
       const frac = s / steps;
       const sx = x1 + (x2 - x1) * frac;
       const sy = y1 + (y2 - y1) * frac;
@@ -2851,8 +2866,9 @@ export class GameEngine implements WorldView {
   /**
    * Authoritative Own-Doorway & Room-Interior engagement volume shared by turrets, frost coils,
    * door-grate gunfire, and Canvas doorway danger-zone rendering.
-   * Guarantees defenses ONLY engage targets inside their own room or directly on THAT room's
-   * bounded exterior doorway porch—never across the hallway or at a neighboring room's door.
+   * Guarantees defenses freely engage targets inside their own room, inside their own doorway
+   * threshold, or directly outside/attacking THAT room's closed or open door—never through solid
+   * walls into adjacent rooms and never across the hallway at a different room's door.
    */
   isPointInRoomKillZone(r: Room, tx: number, ty: number): boolean {
     if (this.inRoom(tx, ty, r)) {
@@ -2869,7 +2885,7 @@ export class GameEngine implements WorldView {
 
     const outwardNormal = r.side === 'left' ? 1 : -1;
     const outDepth = (tx - r.door.x) * outwardNormal;
-    if (outDepth < -10 || outDepth > TURRET_DOOR_PORCH_DEPTH) {
+    if (outDepth < -28 || outDepth > TURRET_DOOR_PORCH_DEPTH) {
       return false;
     }
 
@@ -2899,13 +2915,33 @@ export class GameEngine implements WorldView {
     return this.hasClearDoorWallLineOfSight(r.door.outX, r.door.outY, tx, ty);
   }
 
-  private canRoomDefenseTarget(r: Room, tx: number, ty: number, baseCfgRng: number): boolean {
+  private canRoomDefenseTarget(r: Room, tx: number, ty: number, _baseCfgRng: number): boolean {
     if (!this.isPointInRoomKillZone(r, tx, ty)) return false;
     if (this.inRoom(tx, ty, r)) return true;
 
-    const reducedRng = baseCfgRng * TURRET_RANGE_MULT;
-    const doorReach = Math.min(96, Math.round(reducedRng * 0.6));
-    return Math.hypot(tx - r.door.x, ty - r.door.y) <= doorReach;
+    return this.distanceToDoorBox(r, tx, ty) <= TURRET_DOOR_BOX_REACH;
+  }
+
+  private isTurretProjectileTargetAllowed(srcRm: Room, tx: number, ty: number): boolean {
+    if (this.inRoom(tx, ty, srcRm)) return true;
+    if (!isPointInMansion(tx, ty)) return false;
+
+    for (let ri = 0; ri < this.rooms.length; ri++) {
+      const other = this.rooms[ri];
+      if (other.id !== srcRm.id && this.inRoom(tx, ty, other)) {
+        return false;
+      }
+    }
+
+    if (srcRm.side === 'left' && tx > Config.CENTER_X) return false;
+    if (srcRm.side === 'right' && tx < Config.CENTER_X) return false;
+
+    const outNorm = srcRm.side === 'left' ? 1 : -1;
+    const depth = (tx - srcRm.door.x) * outNorm;
+    if (depth < -32 || depth > TURRET_DOOR_PORCH_DEPTH + 16) return false;
+    if (Math.abs(ty - srcRm.door.y) > TURRET_DOOR_PORCH_HALF_W + 16) return false;
+
+    return this.hasClearDoorWallLineOfSight(srcRm.door.outX, srcRm.door.outY, tx, ty);
   }
 
   private findNearestRoomDefenseZombie(
@@ -2919,7 +2955,14 @@ export class GameEngine implements WorldView {
     for (let i = 0; i < this.zombies.length; i++) {
       const z = this.zombies[i];
       if (!z.alive || z.hp <= 0) continue;
-      if (!this.canRoomDefenseTarget(r, z.x, z.y, baseCfgRng)) continue;
+      const raidMeta = this.raidZombies.get(z.id);
+      const attackingOwnDoor = Boolean(
+        raidMeta &&
+          raidMeta.targetRoomId === r.id &&
+          raidMeta.attackingDoor &&
+          this.isPointInRoomKillZone(r, z.x, z.y),
+      );
+      if (!attackingOwnDoor && !this.canRoomDefenseTarget(r, z.x, z.y, baseCfgRng)) continue;
       const d = Math.hypot(z.x - sx, z.y - sy);
       if (d < bestD) {
         bestD = d;
@@ -2987,23 +3030,52 @@ export class GameEngine implements WorldView {
     return best;
   }
 
+  private getSurvivorAimAngle(s: Survivor): number {
+    if (Math.hypot(s.vx, s.vy) > 0.15) {
+      return Math.atan2(s.vy, s.vx);
+    }
+    if (Number.isFinite(s.aimAngle)) {
+      return s.aimAngle;
+    }
+    return s.facing >= 0 ? 0 : Math.PI;
+  }
+
+  private firePlayerManualShot(s: Survivor): boolean {
+    if (s.gunLv > 0) {
+      return this.tryFireShotgun(s, true);
+    }
+    if (!this.inOwnRoom(s) && isPointInForest(s.x, s.y)) {
+      return this.tryFireStandardCrateShot(s, true);
+    }
+    return false;
+  }
+
   private tryFireStandardCrateShot(s: Survivor, manual: boolean): boolean {
     if (!s.alive || s.shootCd > 0 || s.stunT > 0 || s.isSleeping || this.inOwnRoom(s) || !isPointInForest(s.x, s.y)) {
       return false;
     }
-    const ox = s.x + s.facing * 10;
-    const oy = s.y - 12;
+    const fallbackAng = this.getSurvivorAimAngle(s);
+    let ox = s.x + s.facing * 10;
+    let oy = s.y - 12;
     const hasRifle = s.isPlayer && this.activeEquippedWeapon === 'rifle';
-    const range = manual ? 190 : hasRifle ? 165 : 92;
+    const range = manual ? 210 : hasRifle ? 165 : 92;
     const nearCrate = this.findNearestForestCrate(ox, oy, range);
-    if (!nearCrate) return false;
+    if (!nearCrate && !(manual && s.isPlayer)) return false;
 
     s.shootCd = 0.55;
     s.fireT = 0.16;
-    s.facing = nearCrate.x >= ox ? 1 : -1;
-    const crateDist = Math.max(12, Math.hypot(nearCrate.x - ox, nearCrate.y - oy));
-    const botJitter = !s.isPlayer ? (Math.random() - 0.5) * BOT_AIM_JITTER_CRATE : 0;
-    const ang = Math.atan2(nearCrate.y - oy, nearCrate.x - ox) + botJitter;
+    let crateDist = 155;
+    let ang = fallbackAng;
+    if (nearCrate) {
+      s.facing = nearCrate.x >= ox ? 1 : -1;
+      crateDist = Math.max(12, Math.hypot(nearCrate.x - ox, nearCrate.y - oy));
+      const botJitter = !s.isPlayer ? (Math.random() - 0.5) * BOT_AIM_JITTER_CRATE : 0;
+      ang = Math.atan2(nearCrate.y - oy, nearCrate.x - ox) + botJitter;
+    } else {
+      ox = s.x + Math.cos(fallbackAng) * 10;
+      oy = s.y - 12 + Math.sin(fallbackAng) * 6;
+      s.facing = Math.cos(fallbackAng) >= 0 ? 1 : -1;
+    }
     s.aimAngle = ang;
 
     const proj: Projectile = {
@@ -3022,7 +3094,7 @@ export class GameEngine implements WorldView {
       source: 'turret',
       shooterId: s.id,
     };
-    this.crateTargetedProjectiles.add(proj);
+    if (nearCrate) this.crateTargetedProjectiles.add(proj);
     this.projectiles.push(proj);
     if (s.isPlayer) {
       this.audio.play('turret', 0.55);
@@ -3119,14 +3191,36 @@ export class GameEngine implements WorldView {
           ? 235
           : Config.WOODS_SHOTGUN_AUTO_RANGE;
 
-      const nearZombie = this.findNearestZombie(ox, oy, combatRange);
+      let nearZombie: WoodlandZombie | null = null;
+      if (manual && s.isPlayer) {
+        let bestZDSq = combatRange * combatRange;
+        for (let zi = 0; zi < this.zombies.length; zi++) {
+          const z = this.zombies[zi];
+          if (!z.alive || z.hp <= 0) continue;
+          const dSq = (z.x - ox) * (z.x - ox) + (z.y - oy) * (z.y - oy);
+          if (dSq > bestZDSq) continue;
+          if (this.isSegmentBlockedByWallOrClosedDoor(ox, oy, z.x, z.y)) continue;
+          bestZDSq = dSq;
+          nearZombie = z;
+        }
+      } else {
+        nearZombie = this.findNearestZombie(ox, oy, combatRange);
+      }
+
       const allowPvpTarget = s.isPlayer && manual && this.phase !== 'PREP';
       const nearRival = allowPvpTarget
         ? this.findNearestPvpSurvivor(s, ox, oy, combatRange)
         : null;
       const monsterDist =
         this.phase !== 'PREP' && m && m.hp > 0 ? Math.hypot(m.x - ox, m.y - oy) : Infinity;
-      const monsterInRange = monsterDist <= (isRifle ? RIFLE_MANUAL_RANGE : 240);
+      const monsterBlocked =
+        manual &&
+        s.isPlayer &&
+        m &&
+        m.hp > 0 &&
+        this.isSegmentBlockedByWallOrClosedDoor(ox, oy, m.x, m.y - 12);
+      const monsterInRange =
+        !monsterBlocked && monsterDist <= (isRifle ? RIFLE_MANUAL_RANGE : 240);
       const zombieDist = nearZombie ? Math.hypot(nearZombie.x - ox, nearZombie.y - oy) : Infinity;
       const rivalDist = nearRival ? Math.hypot(nearRival.x - ox, nearRival.y - oy) : Infinity;
 
@@ -3173,7 +3267,7 @@ export class GameEngine implements WorldView {
         return true;
       }
 
-      if (!monsterInRange && s.y < 24) {
+      if (!monsterInRange && isPointInForest(s.x, s.y)) {
         const nearCrate = this.findNearestForestCrate(ox, oy, combatRange);
         if (nearCrate) {
           if (isRifle) {
@@ -3196,7 +3290,7 @@ export class GameEngine implements WorldView {
     }
 
     // 1b. Inside own room: allow shooting an intruding rival Survivor OR a Raid Zombie besieging our door
-    if (insideRoom && !s.isSleeping) {
+    if (insideRoom && (!s.isSleeping || (manual && s.isPlayer))) {
       const intruder =
         s.isPlayer && this.phase !== 'PREP' ? this.findNearestPvpSurvivor(s, ox, oy, 220) : null;
       if (intruder) {
@@ -3257,18 +3351,44 @@ export class GameEngine implements WorldView {
       }
     }
 
-    // 2. Monster targeting (existing behavior preserved)
-    if (!m || m.hp <= 0 || this.phase === 'PREP') {
-      if (manual && s.isPlayer && !insideRoom) {
-        this.spawnFloat(s.x, s.y - 26, 'NO TARGET IN RANGE', '#fbbf24');
+    // 2. Monster aim-assist targeting (with facing/door fallback in manual mode)
+    const fireManualFallback = (): boolean => {
+      if (!manual || !s.isPlayer) return false;
+      if (insideRoom && r) {
+        const outNorm = r.side === 'left' ? 1 : -1;
+        const doorOx = r.door.x;
+        const doorOy = r.door.y - 6;
+        const tx = doorOx + outNorm * 145;
+        const ty = doorOy;
+        if (isRifle) {
+          this.fireRifleRound(s, doorOx, doorOy, tx, ty, true, undefined, false, false, true);
+        } else {
+          this.fireShotgunPellets(s, doorOx, doorOy, tx, ty, true, undefined, false, false, true);
+        }
+        return true;
       }
-      return false;
+      const fallbackAng = this.getSurvivorAimAngle(s);
+      const freeRange = isRifle ? RIFLE_MANUAL_RANGE : 225;
+      const freeOx = s.x + Math.cos(fallbackAng) * 12;
+      const freeOy = s.y - 12 + Math.sin(fallbackAng) * 6;
+      const tx = freeOx + Math.cos(fallbackAng) * freeRange;
+      const ty = freeOy + Math.sin(fallbackAng) * freeRange;
+      if (isRifle) {
+        this.fireRifleRound(s, freeOx, freeOy, tx, ty, true);
+      } else {
+        this.fireShotgunPellets(s, freeOx, freeOy, tx, ty, true);
+      }
+      return true;
+    };
+
+    if (!m || m.hp <= 0 || this.phase === 'PREP') {
+      return fireManualFallback();
     }
 
     let maxRange = isRifle ? RIFLE_MANUAL_RANGE : 240;
     let fromDoorGrate = false;
     if (insideRoom) {
-      if (this.phase !== 'NIGHT' || !r) return false;
+      if (this.phase !== 'NIGHT' || !r) return fireManualFallback();
       ox = r.door.x;
       oy = r.door.y - 6;
       maxRange = manual ? Config.SHOTGUN_DOOR_MANUAL_RANGE : Config.SHOTGUN_DOOR_AUTO_RANGE;
@@ -3281,11 +3401,10 @@ export class GameEngine implements WorldView {
     }
 
     const dist = Math.hypot(m.x - ox, m.y - oy);
-    if (dist > maxRange) {
-      if (manual && s.isPlayer) {
-        this.spawnFloat(s.x, s.y - 26, 'MONSTER OUT OF RANGE', '#fbbf24');
-      }
-      return false;
+    const blockedOutside =
+      !insideRoom && manual && s.isPlayer && this.isSegmentBlockedByWallOrClosedDoor(ox, oy, m.x, m.y - 12);
+    if (dist > maxRange || blockedOutside) {
+      return fireManualFallback();
     }
 
     if (isRifle) {
@@ -5515,22 +5634,24 @@ export class GameEngine implements WorldView {
         }
       }
 
-      // Shotgun / Standard Forest Crate Auto-Fire (human player only; bots fire via BotController reaction delays):
-      // 1) During NIGHT inside own room: blast through the door grate when Monster approaches door
-      // 2) Outside room: auto-fire at nearby Woodland Zombies, Forest Crates, or Monster
+      // Auto-Fire (default AUTO mode) or Continuous Hold-to-Fire (MANUAL mode)
       if (s.isPlayer && s.shootCd <= 0) {
-        if (s.gunLv > 0) {
-          if (
-            this.inOwnRoom(s) &&
-            ((this.phase === 'NIGHT' && m && m.hp > 0) ||
-              (this.phase !== 'PREP' && this.raidZombies.size > 0))
-          ) {
-            this.tryFireShotgun(s, false);
-          } else if (!s.isSleeping && !this.inOwnRoom(s)) {
-            this.tryFireShotgun(s, false);
+        if (this.playerAutoFire) {
+          if (s.gunLv > 0) {
+            if (
+              this.inOwnRoom(s) &&
+              ((this.phase === 'NIGHT' && m && m.hp > 0) ||
+                (this.phase !== 'PREP' && this.raidZombies.size > 0))
+            ) {
+              this.tryFireShotgun(s, false);
+            } else if (!s.isSleeping && !this.inOwnRoom(s)) {
+              this.tryFireShotgun(s, false);
+            }
+          } else if (!s.isSleeping && !this.inOwnRoom(s) && isPointInForest(s.x, s.y)) {
+            this.tryFireStandardCrateShot(s, false);
           }
-        } else if (!s.isSleeping && !this.inOwnRoom(s) && isPointInForest(s.x, s.y)) {
-          this.tryFireStandardCrateShot(s, false);
+        } else if (this.manualFireHeld) {
+          this.firePlayerManualShot(s);
         }
       }
     }
@@ -6808,24 +6929,37 @@ export class GameEngine implements WorldView {
             continue;
           }
           const cfg = Config.TURRETS[b.lv];
-          const rawDecoy = this.monsterRaceEngine.findDecoyShadowInRange(sl.x, sl.y, cfg.rng);
+          const roomDefenseSearchRng = Math.max(cfg.rng, 340);
+          const rawDecoy = this.monsterRaceEngine.findDecoyShadowInRange(
+            sl.x,
+            sl.y,
+            roomDefenseSearchRng,
+          );
           const nearDecoy =
             rawDecoy && this.canRoomDefenseTarget(rm, rawDecoy.x, rawDecoy.y, cfg.rng)
               ? rawDecoy
               : null;
           const rawDemon = nearDecoy
             ? null
-            : this.monsterSkillEngine.findNearestAlliedDemon(sl.x, sl.y, cfg.rng);
+            : this.monsterSkillEngine.findNearestAlliedDemon(sl.x, sl.y, roomDefenseSearchRng);
           const nearAlliedDemon =
             rawDemon && this.canRoomDefenseTarget(rm, rawDemon.x, rawDemon.y, cfg.rng)
               ? rawDemon
               : null;
+          const monsterAttackingOwnDoor = Boolean(
+            m &&
+              !rm.doorBroken &&
+              m.atkTargetType === 'door' &&
+              m.atkTargetId === rm.id &&
+              m.atkPhase &&
+              m.atkPhase !== 'idle',
+          );
           const monsterCanBeTargeted =
-            this.phase === 'NIGHT' &&
             m &&
             m.hp > 0 &&
             !this.monsterRaceEngine.isMonsterInvisible() &&
-            this.canRoomDefenseTarget(rm, m.x, m.y, cfg.rng);
+            (this.canRoomDefenseTarget(rm, m.x, m.y, cfg.rng) ||
+              (monsterAttackingOwnDoor && this.isPointInRoomKillZone(rm, m.x, m.y)));
           const monsterDist =
             monsterCanBeTargeted && m ? Math.hypot(m.x - sl.x, m.y - sl.y) : Infinity;
           const monsterInRange = Boolean(monsterCanBeTargeted);
@@ -6905,9 +7039,9 @@ export class GameEngine implements WorldView {
                 sourceRoomId: rm.id,
                 sourceSlotIdx: slotIdx,
               };
-              if (targetIsZombie) {
-                this.doorGrateProjectiles.add(proj);
-              } else if (targetIsDecoy) {
+              // Room turret bolts fire out of their own doorway lane and must never be absorbed by their own closed door.
+              this.doorGrateProjectiles.add(proj);
+              if (targetIsDecoy) {
                 this.decoyShadowProjectiles.add(proj);
               } else if (targetIsAlliedDemon && nearAlliedDemon) {
                 this.alliedDemonProjectiles.set(proj, nearAlliedDemon.id);
@@ -7513,6 +7647,70 @@ export class GameEngine implements WorldView {
         }
       }
 
+      // 3a. Continuous spatial flight collision for room turret bolts targeting Raid/Door Zombies
+      const isRoomTurretProj = p.source === 'turret' && p.sourceRoomId !== undefined;
+      if (isRoomTurretProj && p.targetZombieId !== undefined) {
+        const srcRm = this.rooms[p.sourceRoomId!];
+        let targetZ: WoodlandZombie | null = null;
+        for (let zi = 0; zi < this.zombies.length; zi++) {
+          if (this.zombies[zi].id === p.targetZombieId && this.zombies[zi].alive) {
+            targetZ = this.zombies[zi];
+            break;
+          }
+        }
+        if (
+          targetZ &&
+          (!srcRm || this.isTurretProjectileTargetAllowed(srcRm, targetZ.x, targetZ.y)) &&
+          segmentIntersectsCircle(p.px, p.py, nextX, nextY, targetZ.x, targetZ.y - 8, targetZ.radius + 10)
+        ) {
+          this.applyDamageToZombie(targetZ, p.dmg, p.shooterId, 0, 0);
+          this.projectiles.splice(i, 1);
+          continue;
+        }
+      }
+
+      // 3a-free. Free-aim survivor projectiles colliding with Zombies along flight path
+      if (
+        isSurvivorShot &&
+        p.targetZombieId === undefined &&
+        !this.crateTargetedProjectiles.has(p) &&
+        !this.pvpTargetedProjectiles.has(p)
+      ) {
+        let hitFreeZ: WoodlandZombie | null = null;
+        let hitFreeZDistSq = Infinity;
+        for (let zi = 0; zi < this.zombies.length; zi++) {
+          const z = this.zombies[zi];
+          if (!z.alive || z.hp <= 0) continue;
+          if (
+            !this.doorGrateProjectiles.has(p) &&
+            this.isSegmentBlockedByWallOrClosedDoor(p.px, p.py, z.x, z.y)
+          ) {
+            continue;
+          }
+          if (segmentIntersectsCircle(p.px, p.py, nextX, nextY, z.x, z.y - 8, z.radius + 9)) {
+            const zDSq = (z.x - p.px) * (z.x - p.px) + (z.y - p.py) * (z.y - p.py);
+            if (zDSq < hitFreeZDistSq) {
+              hitFreeZDistSq = zDSq;
+              hitFreeZ = z;
+            }
+          }
+        }
+        if (hitFreeZ) {
+          let kbX = 0;
+          let kbY = 0;
+          if (p.knockback > 0) {
+            const kdx = p.tx - p.px;
+            const kdy = p.ty - p.py;
+            const kd = Math.max(1, Math.hypot(kdx, kdy));
+            kbX = (kdx / kd) * p.knockback;
+            kbY = (kdy / kd) * p.knockback;
+          }
+          this.applyDamageToZombie(hitFreeZ, p.dmg, p.shooterId, kbX, kbY);
+          this.projectiles.splice(i, 1);
+          continue;
+        }
+      }
+
       // 3b. Real spatial flight collision against Monster (replaces unfair auto-homing on arrival!)
       const isMonsterTargeted =
         !this.crateTargetedProjectiles.has(p) &&
@@ -7524,21 +7722,12 @@ export class GameEngine implements WorldView {
         const mHitR = m.radius * (m.scale || 1) + (p.source === 'turret' ? 9 : 11);
         const segHit = segmentIntersectsCircle(p.px, p.py, nextX, nextY, m.x, m.y - 12, mHitR);
         if (segHit) {
-          // Strict room-bound check: turret bolts never tag a Monster that already escaped across the hallway
+          // Strict cross-room/hallway guard: room turret bolts never tag a Monster in another room or across the hallway
           let blockedByRoomZone = false;
-          if (p.source === 'turret' && !p.shooterId && p.sourceRoomId !== undefined) {
-            const srcRm = this.rooms[p.sourceRoomId];
-            if (srcRm && !this.inRoom(m.x, m.y, srcRm)) {
-              const outNorm = srcRm.side === 'left' ? 1 : -1;
-              const mDepth = (m.x - srcRm.door.x) * outNorm;
-              if (
-                mDepth > TURRET_DOOR_PORCH_DEPTH + 20 ||
-                Math.abs(m.y - srcRm.door.y) > TURRET_DOOR_PORCH_HALF_W + 20 ||
-                (srcRm.side === 'left' && m.x > Config.CENTER_X - 8) ||
-                (srcRm.side === 'right' && m.x < Config.CENTER_X + 8)
-              ) {
-                blockedByRoomZone = true;
-              }
+          if (isRoomTurretProj) {
+            const srcRm = this.rooms[p.sourceRoomId!];
+            if (srcRm && !this.isTurretProjectileTargetAllowed(srcRm, m.x, m.y)) {
+              blockedByRoomZone = true;
             }
           }
           if (!blockedByRoomZone) {
@@ -7603,9 +7792,14 @@ export class GameEngine implements WorldView {
             }
           }
           if (z) {
-            const isBotGunShot = !p.isPlayer && p.shooterId !== undefined;
+            const srcRm = isRoomTurretProj ? this.rooms[p.sourceRoomId!] : undefined;
+            const zoneAllowed = !srcRm || this.isTurretProjectileTargetAllowed(srcRm, z.x, z.y);
+            const isBotGunShot = !isRoomTurretProj && !p.isPlayer && p.shooterId !== undefined;
             const hitZ =
-              !isBotGunShot || Math.hypot(p.tx - z.x, p.ty - (z.y - 10)) <= z.radius + 18;
+              zoneAllowed &&
+              (isRoomTurretProj
+                ? Math.hypot(nextX - z.x, nextY - (z.y - 8)) <= z.radius + 18
+                : !isBotGunShot || Math.hypot(p.tx - z.x, p.ty - (z.y - 10)) <= z.radius + 18);
             if (hitZ) {
               this.applyDamageToZombie(z, p.dmg, p.shooterId, kbX, kbY);
             } else {
@@ -7614,8 +7808,10 @@ export class GameEngine implements WorldView {
           }
         } else if (m && m.hp > 0) {
           // Real spatial arrival check (zero auto-homing! Dodging or stepping back genuinely evades shots)
+          const srcRm = isRoomTurretProj ? this.rooms[p.sourceRoomId!] : undefined;
+          const zoneAllowed = !srcRm || this.isTurretProjectileTargetAllowed(srcRm, m.x, m.y);
           const arrivalHitR = m.radius * (m.scale || 1) + (p.source === 'turret' ? 12 : 16);
-          const hitM = Math.hypot(nextX - m.x, nextY - (m.y - 12)) <= arrivalHitR;
+          const hitM = zoneAllowed && Math.hypot(nextX - m.x, nextY - (m.y - 12)) <= arrivalHitR;
           if (!hitM) {
             this.spawnParticles(nextX, nextY, '#94a3b8', 2, 45);
           } else if ((m.dodgeIframeT ?? 0) > 0) {

@@ -300,3 +300,359 @@ test('Smooth Dusk Lighting, Sawtooth Pacing, 120ms Dodge Buffering, Noise Ripple
   assert.ok(engine.noiseRipples.length > 0, 'Igniting Warding Shrine must emit an acoustic beacon ripple');
 });
 
+test('Room Turrets: freely defend closed doors across all 6 rooms while strictly enforcing cross-room wall occlusion', () => {
+  const engine = createTestEngine();
+  const player = engine.getPlayerSurvivor()!;
+  const m = engine.monster!;
+
+  // 1. Across ALL 6 rooms, a turret behind an INTACT (closed) door MUST detect, fire across the doorway,
+  //    and deal damage to a Monster attacking or standing outside that door (straight-on, AI stop, max reach, corner).
+  for (let roomId = 0; roomId < 6; roomId++) {
+    const rm = engine.rooms[roomId];
+    for (const r of engine.rooms) {
+      r.ownerId = null;
+      r.doorBroken = false;
+      for (const sl of r.slots) sl.building = null;
+    }
+    rm.ownerId = player.id;
+    rm.doorBroken = false;
+    rm.doorHp = 5000;
+    rm.doorMaxHp = 5000;
+    player.roomId = roomId;
+    player.x = rm.bed.x;
+    player.y = rm.bed.y;
+    player.gunLv = 0; // Ensure ONLY the turret can deal damage
+    player.cash = 0;
+    engine.phase = 'NIGHT';
+    engine.phaseTimer = Config.NIGHT_TIME;
+    engine.projectiles = [];
+
+    // Place a Lv.1 Auto Turret in a back-row slot (slot 4 for top/mid, slot 0 for bottom) to test full room reach
+    const slotIdx = roomId >= 4 ? 0 : 4;
+    rm.slots[slotIdx].building = {
+      kind: 'turret',
+      lv: 0,
+      cd: 0,
+      stun: 0,
+      angle: 0,
+      printT: 0,
+      recoil: 0,
+      buildAnim: 0,
+      pulseAnim: 0,
+      muzzleT: 0,
+      beamT: 0,
+      beamTx: 0,
+      beamTy: 0,
+    };
+
+    const outSign = rm.side === 'left' ? 1 : -1;
+    const doorOuterX = rm.door.x + outSign * 20;
+    const positions = [
+      { label: 'door-exterior', x: rm.door.outX, y: rm.door.outY },
+      { label: 'ai-stop-47px', x: doorOuterX + outSign * 47, y: rm.door.y },
+      { label: 'max-melee-72px', x: doorOuterX + outSign * 72, y: rm.door.y },
+      { label: 'angled-corner', x: doorOuterX + outSign * 30, y: rm.door.y + 68 },
+    ];
+
+    for (const pos of positions) {
+      engine.projectiles = [];
+      m.hp = m.maxHp;
+      m.x = pos.x;
+      m.y = pos.y;
+      m.vx = 0;
+      m.vy = 0;
+      m.atkCd = 99;
+      m.atkPhase = 'idle';
+      m.dodgeIframeT = 0;
+      m.phantomStepT = 0;
+      rm.slots[slotIdx].building!.cd = 0;
+      rm.slots[slotIdx].building!.lockT = 0;
+
+      const dmgBefore = engine.stats.dmg;
+      let sawTurretProjectile = false;
+      for (let step = 0; step < 30; step++) {
+        engine.update(0.04);
+        if (engine.projectiles.some((p) => p.source === 'turret' && p.sourceRoomId === roomId)) {
+          sawTurretProjectile = true;
+        }
+      }
+      assert.equal(rm.doorBroken, false, `Room ${roomId} door must still be closed`);
+      assert.ok(
+        sawTurretProjectile,
+        `Room ${roomId} turret must visibly fire projectiles across closed door at ${pos.label} (${pos.x}, ${pos.y})`,
+      );
+      assert.ok(
+        engine.stats.dmg > dmgBefore,
+        `Room ${roomId} turret must register damage on Monster behind closed door at ${pos.label} (${pos.x}, ${pos.y}); dmgDelta=${engine.stats.dmg - dmgBefore}`,
+      );
+      const inCenterSanctuary =
+        Math.hypot(pos.x - Config.CENTER_X, pos.y - Config.CENTER_Y) <= Config.CIRCLE_R + 12;
+      if (!inCenterSanctuary) {
+        assert.ok(
+          m.hp < m.maxHp,
+          `Room ${roomId} turret must reduce Monster HP behind closed door at ${pos.label} (${pos.x}, ${pos.y}); hp=${m.hp}/${m.maxHp}`,
+        );
+      }
+    }
+  }
+
+  // 2. Raid Zombie attacking a closed door MUST also be targeted and damaged by the room's turret across all 6 rooms
+  for (let roomId = 0; roomId < 6; roomId++) {
+    const rm = engine.rooms[roomId];
+    for (const r of engine.rooms) {
+      r.ownerId = null;
+      r.doorBroken = false;
+      for (const sl of r.slots) sl.building = null;
+    }
+    rm.ownerId = player.id;
+    rm.doorBroken = false;
+    rm.doorHp = 5000;
+    rm.doorMaxHp = 5000;
+    player.roomId = roomId;
+    player.x = rm.bed.x;
+    player.y = rm.bed.y;
+    player.gunLv = 0;
+    engine.phase = 'DAY';
+    engine.phaseTimer = Config.DAY_TIME;
+    m.x = Config.CENTER_X;
+    m.y = Config.CENTER_Y;
+    engine.projectiles = [];
+
+    rm.slots[1].building = {
+      kind: 'turret',
+      lv: 0,
+      cd: 0,
+      stun: 0,
+      angle: 0,
+      printT: 0,
+      recoil: 0,
+      buildAnim: 0,
+      pulseAnim: 0,
+      muzzleT: 0,
+      beamT: 0,
+      beamTx: 0,
+      beamTy: 0,
+    };
+
+    const outSign = rm.side === 'left' ? 1 : -1;
+    const doorOuterX = rm.door.x + outSign * 20;
+    const zId = 9000 + roomId;
+    const z = {
+      id: zId,
+      x: doorOuterX + outSign * 50,
+      y: rm.door.y - 34,
+      radius: 13,
+      hp: 120,
+      maxHp: 120,
+      speed: 0,
+      dmg: 10,
+      atkCd: 99,
+      hitT: 0,
+      facing: (rm.side === 'left' ? -1 : 1) as 1 | -1,
+      walkPhase: 0,
+      homeX: doorOuterX + outSign * 50,
+      homeY: rm.door.y - 34,
+      alive: true,
+    };
+    engine.zombies = [z];
+    engine.raidZombies.clear();
+    engine.raidZombies.set(zId, {
+      targetRoomId: roomId,
+      path: [],
+      pathIdx: 0,
+      repathCd: 99,
+      attackingDoor: true,
+      daySpawned: 3,
+    });
+
+    for (let step = 0; step < 30; step++) {
+      engine.update(0.04);
+    }
+    assert.equal(rm.doorBroken, false, `Room ${roomId} door must stay closed during zombie test`);
+    assert.ok(
+      z.hp < 120,
+      `Room ${roomId} turret must hit Raid Zombie attacking closed door; zombie hp=${z.hp}/120`,
+    );
+  }
+
+  // 3. Strict Cross-Room & Cross-Hallway Occlusion:
+  //    Room 0 turret MUST NEVER target or damage a Monster attacking Room 1 (opposite), Room 2 (below),
+  //    inside Room 2 (behind shared solid wall), or resting at the Center Summoning Circle.
+  for (const r of engine.rooms) {
+    r.ownerId = null;
+    r.doorBroken = false;
+    for (const sl of r.slots) sl.building = null;
+  }
+  const rm0 = engine.rooms[0];
+  const rm1 = engine.rooms[1];
+  const rm2 = engine.rooms[2];
+  rm0.ownerId = player.id;
+  player.roomId = 0;
+  player.x = rm0.bed.x;
+  player.y = rm0.bed.y;
+  player.gunLv = 0;
+  engine.phase = 'NIGHT';
+  engine.phaseTimer = Config.NIGHT_TIME;
+  engine.zombies = [];
+  engine.raidZombies.clear();
+
+  rm0.slots[3].building = {
+    kind: 'turret',
+    lv: 2,
+    cd: 0,
+    stun: 0,
+    angle: 0,
+    printT: 0,
+    recoil: 0,
+    buildAnim: 0,
+    pulseAnim: 0,
+    muzzleT: 0,
+    beamT: 0,
+    beamTx: 0,
+    beamTy: 0,
+  };
+
+  const occludedTargets = [
+    { label: 'opposite-room-1-door', x: rm1.door.outX, y: rm1.door.outY },
+    { label: 'opposite-room-1-outer-reach', x: rm1.door.x - 20 - 68, y: rm1.door.y },
+    { label: 'adjacent-room-2-door', x: rm2.door.outX, y: rm2.door.outY },
+    { label: 'inside-room-2-through-wall', x: rm2.x + 120, y: rm2.y + 40 },
+    { label: 'center-summoning-circle', x: Config.CENTER_X, y: Config.CENTER_Y },
+    { label: 'solid-corridor-wall-far-above-door', x: 295, y: 80 },
+  ];
+
+  for (const pt of occludedTargets) {
+    engine.projectiles = [];
+    m.hp = m.maxHp;
+    m.x = pt.x;
+    m.y = pt.y;
+    m.atkCd = 99;
+    m.atkPhase = 'idle';
+    rm0.slots[3].building!.cd = 0;
+    rm0.slots[3].building!.lockT = 0;
+    rm0.slots[3].building!.lockActive = false;
+
+    for (let step = 0; step < 25; step++) {
+      engine.update(0.04);
+    }
+    assert.equal(
+      rm0.slots[3].building!.lockActive,
+      false,
+      `Room 0 turret must NOT lock onto ${pt.label} (${pt.x}, ${pt.y})`,
+    );
+    assert.equal(
+      m.hp,
+      m.maxHp,
+      `Room 0 turret must NOT deal cross-room/wall damage to ${pt.label} (${pt.x}, ${pt.y})`,
+    );
+  }
+});
+
+test('Auto vs Manual Fire Mode: default auto-fire, manual tap + press-and-hold firing, and aim-assist / facing fallback', () => {
+  const engine = createTestEngine();
+  const player = engine.getPlayerSurvivor()!;
+  const m = engine.monster!;
+
+  player.gunLv = 1;
+  player.shootCd = 0;
+  player.x = 360;
+  player.y = -200;
+  engine.phase = 'DAY';
+  engine.phaseTimer = Config.DAY_TIME;
+
+  // 1. Default mode is AUTO and reflects in HUD snapshot
+  assert.equal(engine.getHudSnapshot(null).survivor?.autoFire, true);
+
+  // Place a Woodland Zombie in range -> AUTO mode fires automatically
+  const z = engine.zombies.find((zz) => zz.alive)!;
+  z.hp = 100;
+  z.x = 360;
+  z.y = -270;
+  engine.projectiles = [];
+  engine.update(0.04);
+  assert.ok(
+    engine.projectiles.some((p) => p.source === 'shotgun'),
+    'AUTO mode must fire automatically at nearby threats',
+  );
+
+  // 2. Switch to MANUAL -> auto-fire stops even with target in range
+  engine.dispatch(player.id, { type: 'setFireMode', autoFire: false });
+  assert.equal(engine.getHudSnapshot(null).survivor?.autoFire, false);
+  engine.projectiles = [];
+  player.shootCd = 0;
+  z.x = 360;
+  z.y = -270;
+  for (let i = 0; i < 6; i++) {
+    engine.update(0.04);
+  }
+  assert.equal(
+    engine.projectiles.filter((p) => p.source === 'shotgun').length,
+    0,
+    'MANUAL mode must NOT auto-fire without player press or hold',
+  );
+
+  // 3. Single tap in MANUAL mode fires aim-assisted shot when threat is in range
+  const zHpBefore = z.hp;
+  engine.dispatch(player.id, { type: 'fireShotgun' });
+  assert.equal(
+    engine.projectiles.filter((p) => p.source === 'shotgun').length,
+    Config.SHOTGUN_PELLETS,
+    'Single manual tap must fire immediately',
+  );
+  for (let i = 0; i < 10; i++) engine.update(0.04);
+  assert.ok(z.hp < zHpBefore, 'Manual aim-assisted shot must damage target in range');
+
+  // 4. Press-and-hold in MANUAL mode fires continuously on cooldown in facing direction when no enemy/target is nearby
+  for (const zz of engine.zombies) zz.alive = false;
+  for (const other of engine.survivors) {
+    if (!other.isPlayer) {
+      other.x = 40;
+      other.y = 1100;
+    }
+  }
+  m.x = 360;
+  m.y = 1100;
+  player.x = 360;
+  player.y = 400;
+  player.shootCd = 0;
+  // Steer straight up (angle = -PI/2) so facing-direction fallback fires north
+  engine.dispatch(player.id, { type: 'moveVec', dx: 0, dy: -1 });
+  engine.dispatch(player.id, { type: 'setManualFireHeld', held: true });
+
+  // Fire cycle 1
+  engine.update(0.04);
+  const wave1Pellets = engine.projectiles.filter((p) => p.source === 'shotgun');
+  assert.equal(
+    wave1Pellets.length,
+    Config.SHOTGUN_PELLETS,
+    'Press-and-hold must fire in facing direction even with no threat in range',
+  );
+  assert.ok(
+    wave1Pellets.every((p) => p.ty < p.y),
+    'Facing-direction free-aim must follow active north movement vector',
+  );
+
+  // Advance past cooldown -> fires cycle 2 automatically while held
+  engine.projectiles = [];
+  for (let i = 0; i < 34; i++) {
+    engine.update(0.04);
+  }
+  assert.ok(
+    player.shootCd > 0 || engine.projectiles.some((p) => p.source === 'shotgun'),
+    'Continuous hold must trigger subsequent shots as cooldown finishes',
+  );
+
+  // Release hold -> stops firing once cooldown clears
+  engine.dispatch(player.id, { type: 'setManualFireHeld', held: false });
+  player.shootCd = 0;
+  engine.projectiles = [];
+  for (let i = 0; i < 6; i++) engine.update(0.04);
+  assert.equal(
+    engine.projectiles.filter((p) => p.source === 'shotgun').length,
+    0,
+    'Releasing hold must immediately stop manual firing',
+  );
+});
+
+
+
