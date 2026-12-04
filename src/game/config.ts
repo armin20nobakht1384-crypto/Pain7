@@ -68,6 +68,7 @@ export const Config = {
   BLOOD_BAIT_DURATION: 16,
   BLOOD_BAIT_ORB_FLIGHT: 0.72,
   MUTATION_EMERALD_COST: 1,
+  SLOT_UNLOCK_EMERALD_COST: 1,
   MUTATION_TOAST_DUR: 1.6,
   MUTATION_INFERNO_DPS: 10,
   MUTATION_INFERNO_DUR: 4.0,
@@ -149,9 +150,9 @@ export const Config = {
   MONSTER_NIGHT_PASSIVE_XP_PER_SEC: 4.5, // Steady NIGHT Threat XP -> LV.2 late N1/early N2, LV.3 N2/N3, LV.4 late game
   MONSTER_KILL_XP: 45,
   MONSTER_EVOLVE_HEAL_PCT: 0.18, // +18% max HP flat bonus on level-up (never full-heal)
-  MONSTER_HUNTER_SPEED_MULT: 1.26, // +26% chase speed when hunting exposed survivors at NIGHT
-  MONSTER_RETREAT_HP_PCT: 0.25, // Commit harder before retreating to summoning circle
-  MONSTER_RETARGET_DMG_PCT: 0.38, // >38% max HP lost on one door triggers hiss/retreat/retarget
+  MONSTER_HUNTER_SPEED_MULT: 1.26, // +26% chase speed when actively chasing a spotted survivor in vision cone
+  MONSTER_RETREAT_HP_PCT: 0.30, // Drop below ~30% HP triggers Wounded Escape toward bottom Hell Zone
+  MONSTER_RETARGET_DMG_PCT: 0.24, // Losing >24% max HP at one door triggers break-off & Player-Target Cooldown
   DRAWER_INPUT_GUARD_MS: 280, // Mobile ghost-click guard after opening room build/action drawer
   EMERGENCY_REPAIR_CD: 10,
   EMERGENCY_REPAIR_DUR: 1.2,
@@ -165,7 +166,7 @@ export const Config = {
   SKILLS: {
     roar: { cd: 14, r: 300, stun: 5.0 },
     frenzy: { cd: 16, dur: 5.0 },
-    dash: { cd: 12, dur: 0.45, heal: 0.14 },
+    dash: { cd: 12, dur: 0.45, heal: 0.06 },
   },
   BOT_NAMES: [
     'Kairo_99',
@@ -182,3 +183,72 @@ export const Config = {
     'Kira_X',
   ],
 } as const;
+
+export interface AccountMonsterScaling {
+  readonly accountLevel: number;
+  /** Multiplier applied to Config.MONSTERS base HP (Lv.1-4 fair & killable -> Lv.30 endgame threat) */
+  readonly hpMult: number;
+  /** Multiplier applied to Config.MONSTERS base damage */
+  readonly dmgMult: number;
+  /** Multiplier for AI aggression (skill cadence, vision range bonus, shorter siege cooldown) */
+  readonly aggressionMult: number;
+  /** Incoming turret/gun damage multiplier (1.0 at Lv.1-4 so shots feel honest; gentle armor at high levels) */
+  readonly turretDamageTakenMult: number;
+  /** Siege armor DR applied only at mid/high account levels (0 at Lv.1-4, up to 0.12 at Lv.30) */
+  readonly siegeArmorDr: number;
+}
+
+/**
+ * Computes smooth Player Account Level (Lv.1–30) Monster combat scaling:
+ * - Lv.1–4: Fair, readable, and genuinely killable with solid room turrets + player fire.
+ * - Lv.5–10: Smooth upward ramp matching unlocked tools, Emeralds, Black Market, and stronger cards.
+ * - Lv.11–30: Progressive endgame escalation up to a formidable Lv.30 nightmare.
+ */
+export function computeAccountLevelMonsterScaling(rawAccountLevel: number): AccountMonsterScaling {
+  const lv = Number.isFinite(rawAccountLevel)
+    ? Math.max(1, Math.min(30, Math.round(rawAccountLevel)))
+    : 1;
+
+  let hpMult: number;
+  let dmgMult: number;
+  let aggressionMult: number;
+  let turretDamageTakenMult: number;
+  let siegeArmorDr: number;
+
+  if (lv <= 4) {
+    // Lv.1..4: t in [0, 1] -> ~354 HP at Lv.1, ~447 HP at Lv.4 (base 520)
+    const t = (lv - 1) / 3;
+    hpMult = 0.68 + t * 0.18; // 0.68 -> 0.86
+    dmgMult = 0.78 + t * 0.1; // 0.78 -> 0.88
+    aggressionMult = 0.84 + t * 0.08; // 0.84 -> 0.92
+    turretDamageTakenMult = 1.0; // Zero hidden turret DR wall for early accounts
+    siegeArmorDr = 0;
+  } else if (lv <= 10) {
+    // Lv.5..10: smooth mid-progression ramp as Emeralds, Black Market & gear unlock
+    const t = (lv - 4) / 6; // (0..1]
+    hpMult = 0.86 + t * 0.44; // 0.93 -> 1.30
+    dmgMult = 0.88 + t * 0.24; // 0.92 -> 1.12
+    aggressionMult = 0.92 + t * 0.18; // 0.95 -> 1.10
+    turretDamageTakenMult = 1.0 - t * 0.1; // 0.98 -> 0.90
+    siegeArmorDr = t * 0.05; // 0.01 -> 0.05
+  } else {
+    // Lv.11..30: smooth concave endgame escalation toward Lv.30 apex threat
+    const t = (lv - 10) / 20; // (0..1]
+    const curve = Math.pow(t, 0.9);
+    hpMult = 1.3 + curve * 0.85; // 1.35 -> 2.15
+    dmgMult = 1.12 + curve * 0.36; // 1.14 -> 1.48
+    aggressionMult = 1.1 + curve * 0.24; // 1.11 -> 1.34
+    turretDamageTakenMult = 0.9 - curve * 0.1; // 0.89 -> 0.80
+    siegeArmorDr = 0.05 + curve * 0.07; // 0.05 -> 0.12
+  }
+
+  return {
+    accountLevel: lv,
+    hpMult: Math.round(hpMult * 1000) / 1000,
+    dmgMult: Math.round(dmgMult * 1000) / 1000,
+    aggressionMult: Math.round(aggressionMult * 1000) / 1000,
+    turretDamageTakenMult: Math.round(turretDamageTakenMult * 1000) / 1000,
+    siegeArmorDr: Math.round(siegeArmorDr * 1000) / 1000,
+  };
+}
+

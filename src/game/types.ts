@@ -45,7 +45,13 @@ export type SoundEffect =
   | 'gateCreak'
   | 'shrineIgnite'
   | 'noiseRipple'
-  | 'distantGrowl';
+  | 'distantGrowl'
+  | 'slotUnlock'
+  | 'monsterInvestigate'
+  | 'monsterAlert'
+  | 'monsterWounded'
+  | 'spoilDrop'
+  | 'parryBrace';
 
 export interface AudioPort {
   play(type: SoundEffect, intensity?: number): void;
@@ -110,6 +116,9 @@ export interface RoomSlot {
   x: number;
   y: number;
   building: Building | null;
+  locked?: boolean;
+  unlockCost?: number;
+  unlockFlash?: number;
 }
 
 export interface Room {
@@ -155,7 +164,34 @@ export interface Room {
   doorStressPulse?: number;
   doorZoneAlert?: number;
   doorSuppressedT?: number;
+  doorBraceWarnT?: number;
+  doorBraceArmed?: boolean;
+  doorBraceFlash?: number;
+  tempClosedT?: number;
+  unclaimedHideout?: boolean;
+  isRuined?: boolean;
+  sosActiveT?: number;
+  sosLastAttackedT?: number;
+  sosPlayerShotMonsterT?: number;
+  sosRescueCdT?: number;
   slots: RoomSlot[];
+}
+
+export type UnclaimedRoomPropKind = 'supply_crate' | 'faulty_generator';
+
+export interface UnclaimedRoomProp {
+  id: number;
+  roomId: number;
+  kind: UnclaimedRoomPropKind;
+  x: number;
+  y: number;
+  radius: number;
+  hp: number;
+  maxHp: number;
+  hitT: number;
+  broken: boolean;
+  sparkT: number;
+  cashReward: number;
 }
 
 export interface Survivor {
@@ -288,11 +324,23 @@ export interface WoodlandZombie {
   lungeY?: number;
 }
 
+export type MonsterAwarenessState = 'PATROL' | 'INVESTIGATE' | 'CHASE';
+
 export interface MonsterAfterimage {
   x: number;
   y: number;
   facing: 1 | -1;
   a: number;
+}
+
+export interface MonsterBloodDrop {
+  active: boolean;
+  x: number;
+  y: number;
+  r: number;
+  life: number;
+  maxLife: number;
+  seed: number;
 }
 
 export interface Monster {
@@ -367,6 +415,29 @@ export interface Monster {
   dodgeDirY?: number;
   perfectBuffT?: number;
   perfectFlashT?: number;
+  /** Readable 3-state stealth perception: PATROL -> INVESTIGATE (?) -> CHASE (!) */
+  awarenessState?: MonsterAwarenessState;
+  /** Current directional vision cone heading in radians */
+  visionAngle?: number;
+  /** Vision cone effective sight distance in pixels */
+  visionRange?: number;
+  /** Vision cone half-angle in radians */
+  visionHalfAngle?: number;
+  /** Brief animation timer on awareness state transition (? / !) */
+  alertFlashT?: number;
+  /** Last approximate investigation point (never exact GPS) */
+  investigateX?: number;
+  investigateY?: number;
+  /** True when Monster drops <30% HP and limps toward bottom Hell Zone to heal */
+  woundedEscapeActive?: boolean;
+  /** Remaining Hell Zone healing cooldown in seconds */
+  hellHealCooldownT?: number;
+  /** True while actively gradually regenerating inside Hell Zone */
+  hellHealingActive?: boolean;
+  /** Remaining Player-Target Cooldown preventing back-to-back door camping */
+  playerTargetCooldownT?: number;
+  /** Bitmask tracking one-time HP threshold spoil drops (75% = 1, 50% = 2, 25% = 4) */
+  hpSpoilsCrossedMask?: number;
 }
 
 export type MonsterEvoId = 'emp_roar' | 'trap_stalker' | 'siege_breaker' | 'phantom_step';
@@ -568,6 +639,7 @@ export type GameCommand =
   | { type: 'buyOrUpgrade'; target: 'buildSlot'; slotIdx: number; kind: BuildingKind }
   | { type: 'buyOrUpgrade'; target: 'upgradeSlot'; slotIdx: number }
   | { type: 'sellSlot'; slotIdx: number }
+  | { type: 'unlockSlot'; slotIdx: number }
   | { type: 'repairBlackMarket' }
   | { type: 'blackMarketTrade'; action: BlackMarketAction }
   | { type: 'throwBloodBait'; targetRoomId: number }
@@ -593,6 +665,18 @@ export type GameCommand =
       triggerAlert?: boolean;
       glanceAngle?: number;
       glanceDur?: number;
+    }
+  | {
+      type: 'monsterAwareness';
+      awarenessState: MonsterAwarenessState;
+      visionAngle: number;
+      visionRange: number;
+      visionHalfAngle: number;
+      woundedEscapeActive: boolean;
+      playerTargetCooldownT: number;
+      investigateX?: number;
+      investigateY?: number;
+      spottedPlayer?: boolean;
     };
 
 export type CommandDispatcher = (actorId: string, cmd: GameCommand) => void;
@@ -624,6 +708,7 @@ export interface WorldView {
   readonly nightEventTelegraph: NightEventState | null;
   readonly noiseRipples?: readonly NoiseRipple[];
   readonly forestShrines?: readonly ForestShrine[];
+  readonly unclaimedProps?: readonly UnclaimedRoomProp[];
 }
 
 export interface IActorController {
@@ -647,6 +732,7 @@ export interface DrawerActionItem {
   icon?: BuildingKind | 'sell' | 'upgrade' | 'market' | 'emerald';
   tone?: 'default' | 'sell' | 'emerald';
   previewKind?: BuildingKind;
+  allowInsufficientTap?: boolean;
 }
 
 export interface BlackMarketRivalTarget {
@@ -735,6 +821,7 @@ export interface SurvivorHudData {
   perfectBuffT: number;
   incomingThreat: boolean;
   autoFire: boolean;
+  doorBraceWindow?: boolean;
 }
 
 export interface MonsterHudData {

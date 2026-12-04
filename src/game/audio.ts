@@ -169,6 +169,9 @@ export class AudioSynth implements AudioPort {
         case 'lose':
           this.playDefeatChord(t);
           break;
+        case 'slotUnlock':
+          this.playSlotUnlockChime(t, clampedIntensity);
+          break;
         case 'clawWindup':
           this.playClawWindup(t, clampedIntensity);
           break;
@@ -210,6 +213,21 @@ export class AudioSynth implements AudioPort {
           break;
         case 'distantGrowl':
           this.playDistantGrowl(t, clampedIntensity);
+          break;
+        case 'monsterInvestigate':
+          this.playMonsterInvestigate(t, clampedIntensity);
+          break;
+        case 'monsterAlert':
+          this.playMonsterAlert(t, clampedIntensity);
+          break;
+        case 'monsterWounded':
+          this.playMonsterWounded(t, clampedIntensity);
+          break;
+        case 'spoilDrop':
+          this.playSpoilDrop(t, clampedIntensity);
+          break;
+        case 'parryBrace':
+          this.playParryBrace(t, clampedIntensity);
           break;
       }
     } catch {
@@ -1153,6 +1171,169 @@ export class AudioSynth implements AudioPort {
     osc.start(t);
     osc.stop(t + 0.95);
     this.playFilteredNoise(t + 0.05, 0.72, 0.08 * v, 'lowpass', 320, 1.4);
+  }
+
+  private playSlotUnlockChime(t: number, intensity: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const v = Math.min(1.0, intensity);
+
+    // Subtle mechanical latch release + warm emerald crystal triad shimmer (E5 -> B5 -> E6)
+    this.playFilteredNoise(t, 0.06, 0.1 * v, 'bandpass', 2100, 3.6);
+    const notes = [659.25, 987.77, 1318.51];
+    for (let i = 0; i < notes.length; i++) {
+      const st = t + i * 0.042;
+      const osc = this.ctx.createOscillator();
+      const bp = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+      osc.type = i === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(notes[i], st);
+      osc.frequency.exponentialRampToValueAtTime(notes[i] * 1.012, st + 0.32);
+      bp.type = 'lowpass';
+      bp.frequency.setValueAtTime(3200, st);
+      g.gain.setValueAtTime(0.001, st);
+      g.gain.linearRampToValueAtTime((0.14 - i * 0.025) * v, st + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0008, st + 0.36);
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(this.masterGain);
+      osc.start(st);
+      osc.stop(st + 0.38);
+    }
+  }
+
+  /** Low inquisitive guttural rumble when Monster hears a local sound (? Investigate) */
+  private playMonsterInvestigate(t: number, v: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const osc = this.ctx.createOscillator();
+    const lp = this.ctx.createBiquadFilter();
+    const g = this.ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(106, t);
+    osc.frequency.exponentialRampToValueAtTime(148, t + 0.14);
+    osc.frequency.exponentialRampToValueAtTime(118, t + 0.32);
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(420, t);
+    lp.Q.setValueAtTime(2.6, t);
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.11 * v, t + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
+    osc.connect(lp);
+    lp.connect(g);
+    g.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.36);
+    this.playFilteredNoise(t, 0.18, 0.055 * v, 'bandpass', 640, 2.2);
+  }
+
+  /** Sharp dissonant predator horror sting when spotted inside Monster's vision cone (! Chase) */
+  private playMonsterAlert(t: number, v: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const freqs = [293.66, 311.13]; // D4 + Eb4 tense minor-second horror sting
+    for (let i = 0; i < freqs.length; i++) {
+      const osc = this.ctx.createOscillator();
+      const bp = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freqs[i], t);
+      osc.frequency.exponentialRampToValueAtTime(freqs[i] * (i === 0 ? 1.42 : 1.5), t + 0.09);
+      osc.frequency.exponentialRampToValueAtTime(freqs[i] * 0.62, t + 0.42);
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1150, t);
+      bp.Q.setValueAtTime(1.8, t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.13 * v, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.44);
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.46);
+    }
+    this.playFilteredNoise(t, 0.24, 0.1 * v, 'bandpass', 1550, 2.0);
+  }
+
+  /** Subtle raspy labored wheeze + crimson blood drip during Wounded Escape */
+  private playMonsterWounded(t: number, v: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const osc = this.ctx.createOscillator();
+    const lp = this.ctx.createBiquadFilter();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(142, t);
+    osc.frequency.exponentialRampToValueAtTime(76, t + 0.34);
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(340, t);
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.085 * v, t + 0.045);
+    g.gain.exponentialRampToValueAtTime(0.0008, t + 0.38);
+    osc.connect(lp);
+    lp.connect(g);
+    g.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.4);
+    this.playFilteredNoise(t + 0.03, 0.26, 0.06 * v, 'bandpass', 520, 3.2);
+  }
+
+  /** Crisp metallic/crystalline chime when Monster crosses an HP threshold and spills spoils */
+  private playSpoilDrop(t: number, v: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const notes = [880, 1174.66, 1567.98];
+    for (let i = 0; i < notes.length; i++) {
+      const st = t + i * 0.038;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = i === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(notes[i], st);
+      g.gain.setValueAtTime(0.001, st);
+      g.gain.linearRampToValueAtTime((0.11 - i * 0.018) * v, st + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0008, st + 0.24);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(st);
+      osc.stop(st + 0.26);
+    }
+  }
+
+  /** Heavy steel bulkhead parry clang + resonant shock thud on Perfect Door Brace */
+  private playParryBrace(t: number, v: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    // Sub-bass bulkhead thud
+    const sub = this.ctx.createOscillator();
+    const subG = this.ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(118, t);
+    sub.frequency.exponentialRampToValueAtTime(38, t + 0.22);
+    subG.gain.setValueAtTime(0.001, t);
+    subG.gain.linearRampToValueAtTime(0.32 * v, t + 0.008);
+    subG.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+    sub.connect(subG);
+    subG.connect(this.masterGain);
+    sub.start(t);
+    sub.stop(t + 0.26);
+
+    // Triple inharmonic steel-plate metallic ring
+    const freqs = [540, 815, 1340];
+    for (let i = 0; i < freqs.length; i++) {
+      const osc = this.ctx.createOscillator();
+      const bp = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+      osc.type = i === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freqs[i], t);
+      osc.frequency.exponentialRampToValueAtTime(freqs[i] * 0.94, t + 0.34);
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(freqs[i], t);
+      bp.Q.setValueAtTime(2.6, t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime((0.16 - i * 0.035) * v, t + 0.005);
+      g.gain.exponentialRampToValueAtTime(0.0008, t + 0.36);
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.38);
+    }
+
+    this.playFilteredNoise(t, 0.14, 0.18 * v, 'highpass', 1800, 1.4);
   }
 
   private playFilteredNoise(

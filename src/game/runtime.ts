@@ -208,6 +208,7 @@ export class GameRuntime {
       ((cmd.type === 'buyOrUpgrade' &&
         (cmd.target === 'buildSlot' || cmd.target === 'upgradeSlot')) ||
         cmd.type === 'sellSlot' ||
+        cmd.type === 'unlockSlot' ||
         cmd.type === 'repairBlackMarket' ||
         cmd.type === 'blackMarketTrade' ||
         cmd.type === 'throwBloodBait' ||
@@ -596,6 +597,13 @@ export class GameRuntime {
     }
 
     this.engine.update(dt);
+    if (this.engine.forceHudSync) {
+      this.engine.forceHudSync = false;
+      this.hudAcc = 0;
+      if (this.engine.mode === 'PLAYING') {
+        this.emitHudNow();
+      }
+    }
     this.renderer.updateCam(dt);
     this.renderer.render();
 

@@ -1,27 +1,32 @@
 import { Config } from './config';
 import { GridNav } from './nav';
 import {
+  estimateForestTravelDist,
   getForestWing,
   getNearestForestGate,
   isPointInForest,
+  pickBestTransitionGate,
   type ForestWing,
 } from './worldGeometry';
 import type {
   BotMood,
+  BuildingKind,
   CommandDispatcher,
   IActorController,
   Monster,
+  MonsterAwarenessState,
+  Room,
   Survivor,
   Vec2,
   WorldView,
 } from './types';
 
 /**
- * Decoupled Bot AI Controller (A* Guided).
+ * Decoupled Bot AI Controller (A* Guided + Survival FSM).
  *
  * Architectural guarantee:
  * - Zero mutations to core engine internals.
- * - Keeps all bot memory (path, retreat flag, room target, engaged HP) internal to BotController.
+ * - Keeps all bot memory (survival phase, path, retreat flag, room target, engaged HP) internal to BotController.
  * - Communicates solely via `dispatch(actorId, cmd)`, so it can be replaced or combined with
  *   a future WebSocket/multiplayer network controller without touching `engine.ts`.
  */
@@ -54,12 +59,52 @@ interface BotForestPickupView {
 interface BotExtendedWorldView extends WorldView {
   forestCrates?: BotForestCrateView[];
   forestPickups?: BotForestPickupView[];
+  monsterScaling?: {
+    readonly aggressionMult: number;
+  };
+  hellZone?: {
+    isInside(x: number, y: number): boolean;
+    canMonsterHealInHellZone(): boolean;
+    readonly monsterHealCooldownT: number;
+  };
+}
+
+const TWO_PI = Math.PI * 2;
+const HELL_ZONE_HEAL_X = 360;
+const HELL_ZONE_HEAL_Y = 1415;
+
+// Curated patrol loop across Mansion corridors AND all 3 Cursed Forest wings (zero player GPS!)
+const MONSTER_PATROL_WAYPOINTS: ReadonlyArray<Readonly<{ x: number; y: number }>> = [
+  { x: 360, y: 200 },  // North Spine Hall
+  { x: 360, y: -150 }, // North Forest Clearing
+  { x: 360, y: 560 },  // Central Hall
+  { x: 140, y: 820 },  // West Grand Corridor
+  { x: -160, y: 780 }, // West Forest Wing
+  { x: 360, y: 820 },  // Mid Crossroad
+  { x: 580, y: 820 },  // East Grand Corridor
+  { x: 880, y: 780 },  // East Forest Wing
+  { x: 360, y: 1120 }, // South Spine Hall
+];
+
+function wrapAngle(a: number): number {
+  let out = a;
+  while (out > Math.PI) out -= TWO_PI;
+  while (out < -Math.PI) out += TWO_PI;
+  return out;
+}
+
+function turnAngleToward(cur: number, target: number, maxStep: number): number {
+  const diff = wrapAngle(target - cur);
+  if (Math.abs(diff) <= maxStep) return wrapAngle(target);
+  return wrapAngle(cur + (diff > 0 ? maxStep : -maxStep));
 }
 
 type BotPersonality = 'CAUTIOUS' | 'GREEDY' | 'NERVOUS';
+type SurvivorSurvivalPhase = 'CLAIM_ROOM' | 'FOREST_LOOT' | 'RETREAT_HOME' | 'SHELTER_DEFEND';
 
 interface SurvivorBotMemory {
   personality: BotPersonality;
+  survivalPhase: SurvivorSurvivalPhase;
   econThinkT: number;
   econInterval: number;
   mood: BotMood;
@@ -71,28 +116,54 @@ interface SurvivorBotMemory {
   repairPending: boolean;
   path: Vec2[];
   repathT: number;
+  pathGoalX: number;
+  pathGoalY: number;
   targetCrateId: number | null;
   lastX: number;
   lastY: number;
   stuckT: number;
+  detourSign: 1 | -1;
+  detourT: number;
   steerX: number;
   steerY: number;
   activeThreatKey: string | null;
   threatReactT: number;
-  fleeCommitted: boolean;
-  fleePending: boolean;
-  fleeReactT: number;
+  dodgeReactT: number;
+  dodgePending: boolean;
   lastObjectiveKey: string | null;
   targetSwitchT: number;
   lootPauseT: number;
   crateAimDelayT: number;
   crateEngagedId: number | null;
+  excursionStartCash: number;
+  excursionStartEmeralds: number;
+  wasOutsideRoom: boolean;
+  excursionDoneThisDay: boolean;
+  lastPhase: string;
+}
+
+function getBuildingTable(kind: BuildingKind): ReadonlyArray<{ cost: number }> {
+  switch (kind) {
+    case 'turret':
+      return Config.TURRETS;
+    case 'printer':
+      return Config.PRINTERS;
+    case 'frost':
+      return Config.FROST_COILS;
+    case 'drone':
+      return Config.REPAIR_DRONES;
+    case 'overclock':
+      return Config.OVERCLOCK_NODES;
+  }
 }
 
 export class BotController implements IActorController {
   private readonly nav: GridNav;
   private readonly rng: () => number;
   private thinkT = 0;
+
+  // Scratch vector for zero-allocation tree avoidance steering
+  private readonly steerScratch: Vec2 = { x: 0, y: 0 };
 
   // Survivor bot private AI state
   private readonly survivorMem = new Map<string, SurvivorBotMemory>();
@@ -105,9 +176,34 @@ export class BotController implements IActorController {
   private monsterAvoidT = 0;
   private monsterRoamPauseT = 0;
   private monsterPath: Vec2[] = [];
+  private monsterGoalX = 0;
+  private monsterGoalY = 0;
   private monsterLastX: number = Config.CENTER_X;
   private monsterLastY: number = Config.CENTER_Y;
   private monsterStuckT = 0;
+  private monsterDetourSign: 1 | -1 = 1;
+  private monsterDetourT = 0;
+
+  // 3-State Stealth Perception (PATROL -> INVESTIGATE (?) -> CHASE (!))
+  private monsterAwareness: MonsterAwarenessState = 'PATROL';
+  private monsterVisionAngle = Math.PI * 0.5;
+  private monsterChaseTargetId: string | null = null;
+  private monsterLastSeenX: number = Config.CENTER_X;
+  private monsterLastSeenY: number = Config.CENTER_Y;
+  private monsterLoseSightT = 0;
+  private monsterInvestigateX: number = Config.CENTER_X;
+  private monsterInvestigateY: number = Config.CENTER_Y;
+  private monsterInvestigateTimer = 0;
+  private monsterInvestigateSearching = false;
+  private monsterInvestigateBaseAngle = 0;
+  private monsterLastHeardRippleKey = '';
+
+  // Patrol & 60/40 Pressure Balance with Player-Target Cooldown
+  private monsterPatrolIdx = 0;
+  private monsterPatrolLegT = 0;
+  private monsterDoorSiegeT = 0;
+  private monsterPlayerTargetCooldownT = 0;
+  private monsterPressuredPlayerRoom = false;
 
   constructor(nav: GridNav, rng: () => number = Math.random) {
     this.nav = nav;
@@ -124,16 +220,37 @@ export class BotController implements IActorController {
     this.monsterAvoidT = 0;
     this.monsterRoamPauseT = 0;
     this.monsterPath = [];
+    this.monsterGoalX = 0;
+    this.monsterGoalY = 0;
     this.monsterLastX = Config.CENTER_X;
     this.monsterLastY = Config.CENTER_Y;
     this.monsterStuckT = 0;
+    this.monsterDetourSign = 1;
+    this.monsterDetourT = 0;
+    this.monsterAwareness = 'PATROL';
+    this.monsterVisionAngle = Math.PI * 0.5;
+    this.monsterChaseTargetId = null;
+    this.monsterLastSeenX = Config.CENTER_X;
+    this.monsterLastSeenY = Config.CENTER_Y;
+    this.monsterLoseSightT = 0;
+    this.monsterInvestigateX = Config.CENTER_X;
+    this.monsterInvestigateY = Config.CENTER_Y;
+    this.monsterInvestigateTimer = 0;
+    this.monsterInvestigateSearching = false;
+    this.monsterInvestigateBaseAngle = 0;
+    this.monsterLastHeardRippleKey = '';
+    this.monsterPatrolIdx = Math.floor(this.rng() * MONSTER_PATROL_WAYPOINTS.length);
+    this.monsterPatrolLegT = 0;
+    this.monsterDoorSiegeT = 0;
+    this.monsterPlayerTargetCooldownT = 0;
+    this.monsterPressuredPlayerRoom = false;
   }
 
   private nextReactionDelay(personality: BotPersonality = 'CAUTIOUS'): number {
-    // Natural human reaction window: 0.32s - 0.78s tailored by personality
-    if (personality === 'NERVOUS') return 0.28 + this.rng() * 0.34;
-    if (personality === 'GREEDY') return 0.44 + this.rng() * 0.36;
-    return 0.36 + this.rng() * 0.36;
+    // Natural human reaction window: 0.26s - 0.68s tailored by personality
+    if (personality === 'NERVOUS') return 0.26 + this.rng() * 0.28;
+    if (personality === 'GREEDY') return 0.38 + this.rng() * 0.30;
+    return 0.32 + this.rng() * 0.30;
   }
 
   private getSurvivorMemory(s: Survivor, botIdx = 0): SurvivorBotMemory {
@@ -143,14 +260,15 @@ export class BotController implements IActorController {
       const personality = personalities[(botIdx + Math.floor(this.rng() * 3)) % personalities.length];
       const econInterval =
         personality === 'GREEDY'
-          ? 0.44 + this.rng() * 0.22
+          ? 0.42 + this.rng() * 0.22
           : personality === 'NERVOUS'
-            ? 0.52 + this.rng() * 0.28
-            : 0.48 + this.rng() * 0.26;
+            ? 0.48 + this.rng() * 0.24
+            : 0.45 + this.rng() * 0.24;
       mem = {
         personality,
+        survivalPhase: 'CLAIM_ROOM',
         // Stagger initial decision clock so bots NEVER upgrade or react in synchronized lockstep
-        econThinkT: 0.15 + this.rng() * 0.75 + botIdx * 0.17,
+        econThinkT: 0.15 + this.rng() * 0.65 + botIdx * 0.16,
         econInterval,
         mood: 'CALM',
         moodAlertCdT: 0,
@@ -161,22 +279,30 @@ export class BotController implements IActorController {
         repairPending: false,
         path: [],
         repathT: 0,
+        pathGoalX: 0,
+        pathGoalY: 0,
         targetCrateId: null,
         lastX: s.x,
         lastY: s.y,
         stuckT: 0,
+        detourSign: botIdx % 2 === 0 ? 1 : -1,
+        detourT: 0,
         steerX: 0,
         steerY: 0,
         activeThreatKey: null,
         threatReactT: 0,
-        fleeCommitted: false,
-        fleePending: false,
-        fleeReactT: 0,
+        dodgeReactT: 0,
+        dodgePending: false,
         lastObjectiveKey: null,
         targetSwitchT: 0,
         lootPauseT: 0,
         crateAimDelayT: 0,
         crateEngagedId: null,
+        excursionStartCash: s.cash,
+        excursionStartEmeralds: s.emeralds,
+        wasOutsideRoom: false,
+        excursionDoneThisDay: false,
+        lastPhase: 'PREP',
       };
       this.survivorMem.set(s.id, mem);
     }
@@ -190,9 +316,11 @@ export class BotController implements IActorController {
     desiredY: number,
     dt: number,
     dispatch: CommandDispatcher,
+    urgent = false,
   ): void {
     const stopping = Math.hypot(desiredX, desiredY) < 0.05;
-    const blend = Math.min(1, dt * (stopping ? 9.5 : 6.2));
+    const rate = stopping ? 11.0 : urgent ? 11.5 : 7.2;
+    const blend = Math.min(1, dt * rate);
     mem.steerX += (desiredX - mem.steerX) * blend;
     mem.steerY += (desiredY - mem.steerY) * blend;
     const mag = Math.hypot(mem.steerX, mem.steerY);
@@ -236,8 +364,30 @@ export class BotController implements IActorController {
     }
   }
 
-  private isBotInsideRoom(s: Survivor, r: WorldView['rooms'][number]): boolean {
-    return s.x >= r.x + 6 && s.x <= r.x + r.w - 6 && s.y >= r.y + 6 && s.y <= r.y + r.h - 6;
+  private isBotInsideRoom(s: Survivor, r: Room): boolean {
+    return s.x >= r.x + 8 && s.x <= r.x + r.w - 8 && s.y >= r.y + 8 && s.y <= r.y + r.h - 8;
+  }
+
+  /**
+   * Computes dynamic retreat lead time (in seconds before Nightfall) required for this bot
+   * to physically traverse from its current world position through the nearest Forest Gate
+   * and all the way onto its room's Bed, plus a personality-tuned safety cushion.
+   */
+  private computeRetreatLeadSec(s: Survivor, r: Room, personality: BotPersonality): number {
+    const speed = Math.max(105, s.speed || 138);
+    let travelDist: number;
+    if (isPointInForest(s.x, s.y)) {
+      const gate = pickBestTransitionGate(s.x, s.y, r.bed.x, r.bed.y);
+      travelDist =
+        estimateForestTravelDist(s.x, s.y, gate.outsideX, gate.outsideY) +
+        Math.hypot(r.bed.x - gate.insideX, r.bed.y - gate.insideY) +
+        76;
+    } else {
+      travelDist = Math.hypot(r.bed.x - s.x, r.bed.y - s.y);
+    }
+    const margin = personality === 'NERVOUS' ? 5.2 : personality === 'CAUTIOUS' ? 4.3 : 3.4;
+    const rawSec = travelDist / speed + margin;
+    return Math.max(6.2, Math.min(13.5, rawSec));
   }
 
   private steerSurvivorToPoint(
@@ -248,72 +398,106 @@ export class BotController implements IActorController {
     dt: number,
     world: BotExtendedWorldView,
     dispatch: CommandDispatcher,
+    avoidThreat?: { x: number; y: number; weight?: number },
+    urgent = false,
   ): void {
     const inForestS = isPointInForest(s.x, s.y);
     const inForestT = isPointInForest(tx, ty);
 
-    const steerDirect = (px: number, py: number) => {
+    const steerWithAvoidance = (px: number, py: number) => {
       const dx = px - s.x;
       const dy = py - s.y;
       const d = Math.hypot(dx, dy);
-      if (d > 4) {
-        if (inForestS && mem.stuckT > 0.25) {
-          const perpX = -dy / d;
-          const perpY = dx / d;
-          const vx = dx / d + perpX * 0.65;
-          const vy = dy / d + perpY * 0.65;
-          const vm = Math.max(0.001, Math.hypot(vx, vy));
-          this.applySmoothSteer(s, mem, vx / vm, vy / vm, dt, dispatch);
-        } else {
-          this.applySmoothSteer(s, mem, dx / d, dy / d, dt, dispatch);
-        }
-      } else {
-        this.applySmoothSteer(s, mem, 0, 0, dt, dispatch);
+      if (d <= 4) {
+        this.applySmoothSteer(s, mem, 0, 0, dt, dispatch, urgent);
+        return;
       }
+      let dirX = dx / d;
+      let dirY = dy / d;
+
+      // Smooth tree avoidance whenever traversing the 3-sided Cursed Forest
+      if (inForestS) {
+        this.nav.computeTreeAvoidanceSteer(s.x, s.y, s.radius, dirX, dirY, this.steerScratch);
+        dirX = this.steerScratch.x;
+        dirY = this.steerScratch.y;
+      }
+
+      // Active anti-stuck tangential detour (smoothly curves around corners/trees instead of oscillating)
+      if (mem.detourT > 0) {
+        const perpX = -dirY * mem.detourSign;
+        const perpY = dirX * mem.detourSign;
+        const vx = dirX * 0.55 + perpX * 0.85;
+        const vy = dirY * 0.55 + perpY * 0.85;
+        const vm = Math.max(0.001, Math.hypot(vx, vy));
+        dirX = vx / vm;
+        dirY = vy / vm;
+      }
+
+      this.applySmoothSteer(s, mem, dirX, dirY, dt, dispatch, urgent);
     };
 
     // Direct steering only when both bot and target occupy the same forest wing (no Mansion walls between them)
     if (inForestS && inForestT && getForestWing(s.x, s.y) === getForestWing(tx, ty)) {
       mem.path = [];
-      steerDirect(tx, ty);
+      steerWithAvoidance(tx, ty);
       return;
     }
 
-    if (mem.path.length === 0 || mem.repathT <= 0) {
-      mem.path = this.nav.findPath(s.x, s.y, tx, ty, world.rooms, s, false);
-      mem.repathT = 0.65;
+    const goalShifted = Math.hypot(tx - mem.pathGoalX, ty - mem.pathGoalY) > 36;
+    if (mem.path.length === 0 || mem.repathT <= 0 || goalShifted) {
+      mem.path = this.nav.findPath(s.x, s.y, tx, ty, world.rooms, s, false, avoidThreat);
+      mem.pathGoalX = tx;
+      mem.pathGoalY = ty;
+      mem.repathT = urgent ? 0.45 : 0.72;
     }
-    if (mem.path.length > 0) {
+
+    // Consume any waypoints we have already reached smoothly
+    while (mem.path.length > 0) {
       const wp = mem.path[0];
-      const dx = wp.x - s.x;
-      const dy = wp.y - s.y;
-      const d = Math.hypot(dx, dy);
-      if (d < 14) {
+      const reachR = mem.path.length === 1 ? 10 : 18;
+      if (Math.hypot(wp.x - s.x, wp.y - s.y) <= reachR) {
         mem.path.shift();
       } else {
-        this.applySmoothSteer(s, mem, dx / d, dy / d, dt, dispatch);
+        break;
       }
+    }
+
+    if (mem.path.length > 0) {
+      const wp = mem.path[0];
+      steerWithAvoidance(wp.x, wp.y);
     } else {
-      steerDirect(tx, ty);
+      steerWithAvoidance(tx, ty);
     }
   }
 
   private findForestObjective(
     s: Survivor,
+    r: Room,
     botIdx: number,
     world: BotExtendedWorldView,
+    monster: Monster | null,
   ):
     | { kind: 'pickup'; x: number; y: number }
     | { kind: 'crate'; crate: BotForestCrateView }
     | null {
+    const monsterAlive = Boolean(monster && monster.hp > 0);
+    const homeGate = getNearestForestGate(r.door.outX, r.door.outY);
+    const maxSafeDepthFromGate = world.phase === 'PREP' ? 230 : 340;
+
+    const isSafeFromMonster = (px: number, py: number): boolean => {
+      if (!monsterAlive || !monster || world.phase === 'PREP') return true;
+      return Math.hypot(px - monster.x, py - monster.y) > 240;
+    };
+
     // 1. Check nearby dropped Forest Pickups (Cash, Soul Shards, Emeralds)
     const pickups = world.forestPickups;
     if (pickups && pickups.length > 0) {
       let bestPk: BotForestPickupView | null = null;
-      let bestPkDist = 260;
+      let bestPkDist = 230;
       for (let i = 0; i < pickups.length; i++) {
         const pk = pickups[i];
         if (pk.collected || pk.collectDelay > 0.05) continue;
+        if (!isSafeFromMonster(pk.x, pk.y)) continue;
         const d = Math.hypot(pk.x - s.x, pk.y - s.y);
         if (d < bestPkDist) {
           bestPkDist = d;
@@ -326,22 +510,31 @@ export class BotController implements IActorController {
     }
 
     // 2. Check nearby unopened Supply Crates or Cursed Emeralds
-    for (let i = 0; i < world.lootCrates.length; i++) {
-      const lc = world.lootCrates[i];
-      if (!lc.opened && Math.hypot(lc.x - s.x, lc.y - s.y) < 165) {
-        return { kind: 'pickup', x: lc.x, y: lc.y };
-      }
-    }
     for (let i = 0; i < world.woodsEmeralds.length; i++) {
       const em = world.woodsEmeralds[i];
-      if (!em.collected && Math.hypot(em.x - s.x, em.y - s.y) < 185) {
+      if (
+        !em.collected &&
+        isSafeFromMonster(em.x, em.y) &&
+        Math.hypot(em.x - s.x, em.y - s.y) < 190 &&
+        Math.hypot(em.x - homeGate.outsideX, em.y - homeGate.outsideY) < maxSafeDepthFromGate + 80
+      ) {
         return { kind: 'pickup', x: em.x, y: em.y };
       }
     }
+    for (let i = 0; i < world.lootCrates.length; i++) {
+      const lc = world.lootCrates[i];
+      if (
+        !lc.opened &&
+        isSafeFromMonster(lc.x, lc.y) &&
+        Math.hypot(lc.x - s.x, lc.y - s.y) < 175
+      ) {
+        return { kind: 'pickup', x: lc.x, y: lc.y };
+      }
+    }
 
-    // 3. Locate an unbroken Wooden or Silver Forest Crate, fanning bots naturally across North, West & East wings
-    const preferredWings: readonly ForestWing[] = ['north', 'west', 'east'];
-    const preferredWing = preferredWings[botIdx % preferredWings.length];
+    // 3. Locate a nearby unbroken Wooden or Silver Forest Crate (preferring the wing nearest our home gate!)
+    const preferredWings: readonly ForestWing[] = [homeGate.id, 'north', 'west', 'east'];
+    const preferredWing = preferredWings[botIdx === 0 ? 0 : (botIdx % 3) + 1] ?? homeGate.id;
     const crates = world.forestCrates;
     if (crates && crates.length > 0) {
       let bestCrate: BotForestCrateView | null = null;
@@ -349,14 +542,20 @@ export class BotController implements IActorController {
       for (let i = 0; i < crates.length; i++) {
         const fc = crates[i];
         if (fc.broken || fc.hp <= 0) continue;
-        // Without a gun yet, prefer quick 20-HP Wooden Crates over 100-HP Silver Crates
-        const silverPenalty = fc.tier === 'silver' && s.gunLv === 0 ? 220 : 0;
-        const zonePenalty = fc.zone === 3 && world.phase === 'NIGHT' ? 140 : 0;
-        const wingBonus = getForestWing(fc.x, fc.y) === preferredWing ? -155 : 0;
-        // Spread bots across different crates using botIdx offset
-        const spreadBias = ((fc.id + botIdx) % 3) * 18;
+        if (!isSafeFromMonster(fc.x, fc.y)) continue;
+        // Never over-extend into deep Zone 3 during short PREP or without a shotgun
+        if (fc.zone === 3 && (world.phase === 'PREP' || s.gunLv === 0)) continue;
+        const gateDist = Math.hypot(fc.x - homeGate.outsideX, fc.y - homeGate.outsideY);
+        if (gateDist > maxSafeDepthFromGate + 140) continue;
+
+        const silverPenalty = fc.tier === 'silver' && s.gunLv === 0 ? 260 : 0;
+        const zonePenalty = fc.zone === 3 ? 130 : fc.zone === 2 ? 30 : 0;
+        const wingBonus = getForestWing(fc.x, fc.y) === preferredWing ? -135 : 0;
+        const homeGateBonus = getForestWing(fc.x, fc.y) === homeGate.id ? -85 : 0;
+        const spreadBias = ((fc.id + botIdx) % 3) * 16;
         const dist = Math.hypot(fc.x - s.x, fc.y - s.y);
-        const score = dist + silverPenalty + zonePenalty + spreadBias + wingBonus;
+        const score =
+          dist + gateDist * 0.35 + silverPenalty + zonePenalty + spreadBias + wingBonus + homeGateBonus;
         if (score < bestScore) {
           bestScore = score;
           bestCrate = fc;
@@ -367,15 +566,17 @@ export class BotController implements IActorController {
       }
     }
 
-    // Fallback to unopened supply crate anywhere in the forest (preferring bot's wing)
+    // Fallback to nearby unopened supply crate
     let fallbackCrate: { x: number; y: number } | null = null;
     let fallbackScore = Number.POSITIVE_INFINITY;
     for (let i = 0; i < world.lootCrates.length; i++) {
       const lc = world.lootCrates[i];
-      if (!lc.opened) {
+      if (!lc.opened && isSafeFromMonster(lc.x, lc.y)) {
+        const gateDist = Math.hypot(lc.x - homeGate.outsideX, lc.y - homeGate.outsideY);
+        if (gateDist > maxSafeDepthFromGate + 140) continue;
         const sc =
           Math.hypot(lc.x - s.x, lc.y - s.y) +
-          (getForestWing(lc.x, lc.y) === preferredWing ? -140 : 0);
+          (getForestWing(lc.x, lc.y) === homeGate.id ? -120 : 0);
         if (sc < fallbackScore) {
           fallbackScore = sc;
           fallbackCrate = { x: lc.x, y: lc.y };
@@ -388,6 +589,53 @@ export class BotController implements IActorController {
     return null;
   }
 
+  /**
+   * Finds the highest-priority upgradeable building across ONLY the 6 base unlocked slots (!sl.locked).
+   * Never upgrades locked slots and never stalls on max-level slots.
+   */
+  private findBestUpgradeableSlot(
+    r: Room,
+    cash: number,
+    personality: BotPersonality,
+  ): number {
+    let bestIdx = -1;
+    let bestScore = -9999;
+
+    for (let i = 0; i < r.slots.length; i++) {
+      const sl = r.slots[i];
+      if (sl.locked || !sl.building) continue;
+      const tbl = getBuildingTable(sl.building.kind);
+      const nextTier = tbl[sl.building.lv + 1];
+      if (!nextTier || cash < nextTier.cost) continue;
+
+      let kindPriority = 0;
+      switch (sl.building.kind) {
+        case 'turret':
+          kindPriority = personality === 'CAUTIOUS' || personality === 'NERVOUS' ? 45 : 34;
+          break;
+        case 'printer':
+          kindPriority = personality === 'GREEDY' ? 46 : 30;
+          break;
+        case 'frost':
+          kindPriority = 26;
+          break;
+        case 'drone':
+          kindPriority = personality === 'NERVOUS' ? 36 : 24;
+          break;
+        case 'overclock':
+          kindPriority = 28;
+          break;
+      }
+      // Prefer upgrading lowest-level structures first for smooth balanced scaling
+      const score = kindPriority - sl.building.lv * 18 - nextTier.cost * 0.05;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
   private updateSurvivorBot(
     s: Survivor,
     botIdx: number,
@@ -396,12 +644,19 @@ export class BotController implements IActorController {
     dispatch: CommandDispatcher,
     claimedInTick: Set<number>,
   ): void {
-    // 1. Claim an empty room on match start
+    // 1. Phase CLAIM_ROOM: claim an empty room rapidly at match start
     if (s.roomId === null && s.path.length === 0) {
       const open = world.rooms.filter((r) => r.ownerId === null && !claimedInTick.has(r.id));
       const pool = open.length > 0 ? open : world.rooms.filter((r) => r.ownerId === null);
       if (pool.length > 0) {
-        const pick = pool[Math.floor(this.rng() * pool.length)];
+        // Pick among the 2 closest unclaimed rooms for quick claiming without identical determinism
+        pool.sort(
+          (a, b) =>
+            Math.hypot(a.door.outX - s.x, a.door.outY - s.y) -
+            Math.hypot(b.door.outX - s.x, b.door.outY - s.y),
+        );
+        const topK = Math.min(2, pool.length);
+        const pick = pool[Math.floor(this.rng() * topK)];
         claimedInTick.add(pick.id);
         dispatch(s.id, { type: 'walkToRoom', roomId: pick.id });
       }
@@ -415,14 +670,23 @@ export class BotController implements IActorController {
     const mem = this.getSurvivorMemory(s, botIdx);
     mem.repathT = Math.max(0, mem.repathT - dt);
     mem.threatReactT = Math.max(0, mem.threatReactT - dt);
-    mem.fleeReactT = Math.max(0, mem.fleeReactT - dt);
+    mem.dodgeReactT = Math.max(0, mem.dodgeReactT - dt);
     mem.targetSwitchT = Math.max(0, mem.targetSwitchT - dt);
     mem.lootPauseT = Math.max(0, mem.lootPauseT - dt);
     mem.crateAimDelayT = Math.max(0, mem.crateAimDelayT - dt);
     mem.moodAlertCdT = Math.max(0, mem.moodAlertCdT - dt);
     mem.glanceCdT = Math.max(0, mem.glanceCdT - dt);
     mem.repairReactT = Math.max(0, mem.repairReactT - dt);
+    mem.detourT = Math.max(0, mem.detourT - dt);
     mem.weaveT += dt;
+
+    // Reset daily excursion flag when a new DAY or PREP phase starts
+    if (world.phase !== mem.lastPhase) {
+      if (world.phase === 'DAY' || world.phase === 'PREP') {
+        mem.excursionDoneThisDay = false;
+      }
+      mem.lastPhase = world.phase;
+    }
 
     // Individual staggered decision clock (prevents synchronized lockstep upgrades/actions)
     mem.econThinkT -= dt;
@@ -431,17 +695,42 @@ export class BotController implements IActorController {
       mem.econThinkT = mem.econInterval * (0.85 + this.rng() * 0.3);
     }
 
-    mem.stuckT += dt;
-    if (mem.stuckT >= 0.45) {
-      if (Math.hypot(s.x - mem.lastX, s.y - mem.lastY) < 4) {
-        mem.path = [];
+    const insideOwnRoom = this.isBotInsideRoom(s, r);
+    const inForest = isPointInForest(s.x, s.y);
+
+    // Track excursion loot gain whenever bot steps outside vs returns inside
+    if (!insideOwnRoom && !mem.wasOutsideRoom) {
+      mem.wasOutsideRoom = true;
+      mem.excursionStartCash = s.cash;
+      mem.excursionStartEmeralds = s.emeralds;
+    } else if (insideOwnRoom && mem.wasOutsideRoom) {
+      mem.wasOutsideRoom = false;
+      if (s.cash - mem.excursionStartCash >= 45 || s.emeralds > mem.excursionStartEmeralds) {
+        mem.excursionDoneThisDay = true;
       }
-      mem.lastX = s.x;
-      mem.lastY = s.y;
-      mem.stuckT = 0;
     }
 
-    const insideOwnRoom = this.isBotInsideRoom(s, r);
+    // Smooth anti-stuck progress check (triggers clean corner/tree detour + repath — never warps!)
+    const isMovingIntent = Math.hypot(mem.steerX, mem.steerY) > 0.12 || s.path.length > 0;
+    if (isMovingIntent && !insideOwnRoom) {
+      mem.stuckT += dt;
+      if (mem.stuckT >= 0.4) {
+        if (Math.hypot(s.x - mem.lastX, s.y - mem.lastY) < 5) {
+          mem.detourSign = mem.detourSign === 1 ? -1 : 1;
+          mem.detourT = 0.42;
+          mem.path = [];
+          mem.repathT = 0;
+        }
+        mem.lastX = s.x;
+        mem.lastY = s.y;
+        mem.stuckT = 0;
+      }
+    } else {
+      mem.stuckT = 0;
+      mem.lastX = s.x;
+      mem.lastY = s.y;
+    }
+
     const m = world.monster;
     const monsterAlive = Boolean(m && m.hp > 0);
     const distToMonster =
@@ -449,11 +738,16 @@ export class BotController implements IActorController {
     const distMonsterToDoor =
       monsterAlive && m ? Math.hypot(m.x - r.door.outX, m.y - r.door.outY) : Number.POSITIVE_INFINITY;
 
+    const botWing = getForestWing(s.x, s.y);
+    const monsterWing = monsterAlive && m ? getForestWing(m.x, m.y) : null;
+    const monsterInSameWing =
+      botWing !== null && monsterWing !== null && botWing === monsterWing;
+
     // Personality-calibrated threat perception distances
     const alertDist =
-      mem.personality === 'NERVOUS' ? 310 : mem.personality === 'CAUTIOUS' ? 285 : 230;
+      mem.personality === 'NERVOUS' ? 340 : mem.personality === 'CAUTIOUS' ? 305 : 260;
     const panicDist =
-      mem.personality === 'NERVOUS' ? 215 : mem.personality === 'CAUTIOUS' ? 190 : 155;
+      mem.personality === 'NERVOUS' ? 230 : mem.personality === 'CAUTIOUS' ? 205 : 175;
 
     const monsterBesiegingOwnDoor =
       world.phase === 'NIGHT' &&
@@ -470,12 +764,12 @@ export class BotController implements IActorController {
       if (insideOwnRoom && !r.doorBroken && (monsterBesiegingOwnDoor || doorDamagedRecently)) {
         nextMood = 'COWER';
       } else if (
-        (!insideOwnRoom && (distToMonster <= panicDist || s.hp < s.maxHp * 0.5)) ||
+        (!insideOwnRoom && (distToMonster <= panicDist || s.hp < s.maxHp * 0.6)) ||
         (r.doorBroken && distToMonster <= 240)
       ) {
         nextMood = 'PANIC';
       } else if (
-        (!insideOwnRoom && (distToMonster <= alertDist || (isPointInForest(m!.x, m!.y) && distToMonster < 340))) ||
+        (!insideOwnRoom && (distToMonster <= alertDist || (monsterInSameWing && distToMonster < 460))) ||
         (insideOwnRoom && distMonsterToDoor <= 150)
       ) {
         nextMood = 'ALERT';
@@ -495,7 +789,7 @@ export class BotController implements IActorController {
       dispatch(s.id, { type: 'botMood', mood: nextMood, triggerAlert });
     }
 
-    // Over-the-shoulder nervous glance back at the Monster while fleeing in PANIC / ALERT
+    // Over-the-shoulder nervous glance back at the Monster while fleeing
     if (
       !insideOwnRoom &&
       monsterAlive &&
@@ -514,16 +808,16 @@ export class BotController implements IActorController {
       });
     }
 
-    // Active Threat Shooting with human reaction delay (0.3s-0.75s on new threats / target switches)
+    // Active Threat Shooting with human reaction delay (no instant aimbots!)
     const monsterOnOwnSide =
       monsterAlive &&
       m &&
       (r.side === 'left' ? m.x <= Config.CENTER_X - 18 : m.x >= Config.CENTER_X + 18) &&
-      distMonsterToDoor <= 68;
+      distMonsterToDoor <= 74;
     const monsterThreatNear =
       world.phase !== 'PREP' &&
       monsterAlive &&
-      ((!insideOwnRoom && distToMonster <= 215) || (insideOwnRoom && Boolean(monsterOnOwnSide)));
+      ((!insideOwnRoom && distToMonster <= 220) || (insideOwnRoom && Boolean(monsterOnOwnSide)));
 
     let nearestZombieId: number | null = null;
     let nearestZombieDist = Infinity;
@@ -538,7 +832,7 @@ export class BotController implements IActorController {
         }
       } else if (world.phase !== 'PREP') {
         const zdDoor = Math.hypot(z.x - r.door.outX, z.y - r.door.outY);
-        if (zdDoor <= 74 && zdDoor < nearestZombieDist) {
+        if (zdDoor <= 78 && zdDoor < nearestZombieDist) {
           nearestZombieDist = zdDoor;
           nearestZombieId = z.id;
         }
@@ -567,66 +861,75 @@ export class BotController implements IActorController {
       dispatch(s.id, { type: 'fireShotgun' });
     }
 
-    // 2. Determine whether this bot should actively loot the Forest or retreat to its room
-    const nightCount = world.nightCount ?? 1;
-    const isDesignatedLooter =
-      world.phase === 'PREP' || world.phase === 'DAY'
-        ? botIdx < 3
-        : nightCount <= 1
-          ? botIdx < 2
-          : botIdx < 2 && s.cash < (mem.personality === 'GREEDY' ? 165 : 125);
+    // =========================================================================
+    // 2. SURVIVAL PHASE & SELF-PRESERVATION EVALUATION (Zero Night Suicide Runs!)
+    // =========================================================================
+    const retreatLeadSec = this.computeRetreatLeadSec(s, r, mem.personality);
+    const nightfallImminent =
+      (world.phase === 'PREP' || world.phase === 'DAY') && world.phaseTimer <= retreatLeadSec;
+    const isNight = world.phase === 'NIGHT';
 
-    const monsterApproaching =
+    const monsterThreateningOutside =
       world.phase !== 'PREP' &&
       monsterAlive &&
       m !== null &&
-      (distToMonster < alertDist || (isPointInForest(m.x, m.y) && distToMonster < 340));
-    const lowHp = s.hp < s.maxHp * 0.5;
+      (distToMonster < alertDist ||
+        (monsterInSameWing && distToMonster < 480) ||
+        (inForest && isPointInForest(m.x, m.y) && distToMonster < 400));
+
+    const lowHpOutside = s.hp < s.maxHp * 0.65;
     const doorUnderAttack =
-      world.phase !== 'PREP' && !r.doorBroken && r.doorHp < r.doorMaxHp * 0.82;
-    const richEnoughAtNight =
-      world.phase === 'NIGHT' &&
-      nightCount >= 2 &&
-      s.cash >= (mem.personality === 'GREEDY' ? 210 : 155);
+      world.phase !== 'PREP' && !r.doorBroken && r.doorHp < r.doorMaxHp * 0.85;
 
-    const rawShouldRetreat =
-      lowHp || monsterApproaching || doorUnderAttack || richEnoughAtNight;
+    const lootGainTarget =
+      mem.personality === 'GREEDY' ? 115 : mem.personality === 'CAUTIOUS' ? 85 : 65;
+    const grabbedGoodLoot =
+      !insideOwnRoom &&
+      (s.cash - mem.excursionStartCash >= lootGainTarget ||
+        s.emeralds > mem.excursionStartEmeralds ||
+        s.carriedLoot >= lootGainTarget);
 
-    // Natural human shock hesitation (0.28s-0.72s) before pivoting and sprinting away
-    if (rawShouldRetreat) {
-      if (!mem.fleeCommitted && !mem.fleePending) {
-        if (insideOwnRoom) {
-          mem.fleeCommitted = true;
-        } else {
-          mem.fleePending = true;
-          mem.fleeReactT = this.nextReactionDelay(mem.personality);
-        }
-      } else if (mem.fleePending && mem.fleeReactT <= 0) {
-        mem.fleePending = false;
-        mem.fleeCommitted = true;
-      }
-    } else {
-      mem.fleeCommitted = false;
-      mem.fleePending = false;
-      mem.fleeReactT = 0;
-    }
+    // Must return home immediately if Night, Nightfall imminent, Monster nearby, hurt, door hit, or haul complete
+    const mustRetreatHome =
+      isNight ||
+      nightfallImminent ||
+      monsterThreateningOutside ||
+      lowHpOutside ||
+      doorUnderAttack ||
+      grabbedGoodLoot;
 
-    const shouldRetreatToRoom = rawShouldRetreat && mem.fleeCommitted;
+    // Only allow deliberate forest loot excursions during safe PREP / DAY windows with plenty of time left!
+    const safeToVentureOut =
+      !mustRetreatHome &&
+      !mem.excursionDoneThisDay &&
+      (world.phase === 'DAY' || (world.phase === 'PREP' && botIdx < 2)) &&
+      world.phaseTimer > retreatLeadSec + 2.2 &&
+      s.hp >= s.maxHp * 0.72 &&
+      (!insideOwnRoom || s.cash < (mem.personality === 'GREEDY' ? 240 : 185));
 
-    // Detect when previously targeted crate just broke -> brief natural loot pause
+    // Detect when previously targeted crate just broke -> brief natural pickup check
     if (mem.targetCrateId !== null) {
       const prevCrate = world.forestCrates?.find((c) => c.id === mem.targetCrateId);
       if (!prevCrate || prevCrate.broken || prevCrate.hp <= 0) {
         mem.targetCrateId = null;
         mem.crateEngagedId = null;
-        mem.lootPauseT = 0.38 + this.rng() * 0.34;
+        mem.lootPauseT = 0.22 + this.rng() * 0.22;
       }
     }
 
-    const objective =
-      isDesignatedLooter && !shouldRetreatToRoom
-        ? this.findForestObjective(s, botIdx, world)
-        : null;
+    const objective = safeToVentureOut
+      ? this.findForestObjective(s, r, botIdx, world, m)
+      : null;
+
+    if (mustRetreatHome && !insideOwnRoom) {
+      mem.survivalPhase = 'RETREAT_HOME';
+    } else if (objective && safeToVentureOut) {
+      mem.survivalPhase = 'FOREST_LOOT';
+    } else if (!insideOwnRoom) {
+      mem.survivalPhase = 'RETREAT_HOME';
+    } else {
+      mem.survivalPhase = 'SHELTER_DEFEND';
+    }
 
     const objectiveKey = objective
       ? objective.kind === 'crate'
@@ -635,8 +938,8 @@ export class BotController implements IActorController {
       : null;
 
     if (objectiveKey !== mem.lastObjectiveKey) {
-      if (mem.lastObjectiveKey !== null && objectiveKey !== null && !shouldRetreatToRoom) {
-        mem.targetSwitchT = this.nextReactionDelay(mem.personality);
+      if (mem.lastObjectiveKey !== null && objectiveKey !== null && mem.survivalPhase === 'FOREST_LOOT') {
+        mem.targetSwitchT = 0.24 + this.rng() * 0.26;
       }
       mem.lastObjectiveKey = objectiveKey;
       mem.targetCrateId = objective && objective.kind === 'crate' ? objective.crate.id : null;
@@ -645,65 +948,122 @@ export class BotController implements IActorController {
       }
     }
 
-    // Brief natural hesitation while reacting to a threat, switching targets, or looting a broken crate
-    const pausingForReaction =
-      (!shouldRetreatToRoom && (mem.targetSwitchT > 0 || mem.lootPauseT > 0)) ||
-      (rawShouldRetreat && !mem.fleeCommitted && mem.fleeReactT > 0);
-
-    if (pausingForReaction) {
-      // During shock hesitation, glance toward the Monster instead of staring blankly ahead
-      if (rawShouldRetreat && monsterAlive && m && mem.fleeReactT > 0 && mem.glanceCdT <= 0.4) {
-        dispatch(s.id, {
-          type: 'botMood',
-          mood: mem.mood,
-          glanceAngle: Math.atan2(m.y - s.y, m.x - s.x),
-          glanceDur: 0.3,
-        });
-      }
-      this.applySmoothSteer(s, mem, 0, 0, dt, dispatch);
-    } else if (
+    // =========================================================================
+    // 3. DEFENSIVE OUTDOOR DODGE (Evade Monster lunges/windups instead of face-tanking)
+    // =========================================================================
+    const imminentMeleeDanger =
       !insideOwnRoom &&
-      shouldRetreatToRoom &&
       monsterAlive &&
-      m &&
-      s.gunLv > 0 &&
-      distToMonster < 165 &&
-      isPointInForest(s.x, s.y)
-    ) {
-      // Nervous open-woods backpedal/weave away from closing Monster instead of robotic straight line
-      const awayX = s.x - m.x;
-      const awayY = s.y - m.y;
-      const d = Math.max(1, Math.hypot(awayX, awayY));
-      const nx = awayX / d;
-      const ny = awayY / d;
-      const sway = Math.sin(mem.weaveT * 4.8 + mem.weaveSeed) * 0.32;
-      const vx = nx - ny * sway;
-      const vy = ny + nx * sway;
-      const vm = Math.max(0.001, Math.hypot(vx, vy));
-      this.applySmoothSteer(s, mem, vx / vm, vy / vm, dt, dispatch);
-    } else if (objective) {
+      m !== null &&
+      world.phase !== 'PREP' &&
+      (distToMonster <= 96 ||
+        (distToMonster <= 132 &&
+          (m.atkPhase === 'windup' || m.state === 'DASH' || m.hunterChaseActive)));
+
+    if (imminentMeleeDanger && (s.dodgeCd ?? 0) <= 0 && (s.dodgeT ?? 0) <= 0) {
+      if (!mem.dodgePending) {
+        mem.dodgePending = true;
+        // Brief believable human reflex (0.10s - 0.22s) before dodging
+        mem.dodgeReactT = mem.personality === 'NERVOUS' ? 0.10 + this.rng() * 0.08 : 0.14 + this.rng() * 0.10;
+      } else if (mem.dodgeReactT <= 0) {
+        mem.dodgePending = false;
+        dispatch(s.id, { type: 'dodge' });
+      }
+    } else {
+      mem.dodgePending = false;
+    }
+
+    // =========================================================================
+    // 4. MOVEMENT EXECUTION BY SURVIVAL PHASE
+    // =========================================================================
+    const threatAvoid =
+      monsterAlive && m && world.phase !== 'PREP'
+        ? { x: m.x, y: m.y, weight: 520 }
+        : undefined;
+
+    if (mem.survivalPhase === 'RETREAT_HOME') {
+      // Never pause/freeze in place when retreating!
+      if (inForest && monsterAlive && m && distToMonster < 215 && world.phase !== 'PREP') {
+        // Smart Outdoor Evasion: kite toward safest Forest Gate OR closer Warding Shrine while curving away from Monster
+        const safeGate = pickBestTransitionGate(s.x, s.y, r.bed.x, r.bed.y, threatAvoid);
+        let anchorX = safeGate.outsideX;
+        let anchorY = safeGate.outsideY;
+        const gateDist = Math.hypot(anchorX - s.x, anchorY - s.y);
+
+        // Check if a lit or ready Warding Shrine in the same wing is closer & safer than the gate
+        if (world.forestShrines && world.forestShrines.length > 0 && gateDist > 165) {
+          for (let si = 0; si < world.forestShrines.length; si++) {
+            const sh = world.forestShrines[si];
+            if (sh.wing !== botWing) continue;
+            if (sh.litT <= 0 && sh.cooldownT > 0) continue;
+            const dSh = Math.hypot(sh.x - s.x, sh.y - s.y);
+            const dMonSh = Math.hypot(sh.x - m.x, sh.y - m.y);
+            if (dSh < gateDist * 0.72 && dMonSh > distToMonster + 45) {
+              anchorX = sh.x;
+              anchorY = sh.y;
+              break;
+            }
+          }
+        }
+
+        const toAx = anchorX - s.x;
+        const toAy = anchorY - s.y;
+        const toAD = Math.max(1, Math.hypot(toAx, toAy));
+        const awayX = s.x - m.x;
+        const awayY = s.y - m.y;
+        const awayD = Math.max(1, Math.hypot(awayX, awayY));
+
+        // If very close to the gate opening, sprint straight through into the Mansion!
+        if (gateDist < 95) {
+          this.steerSurvivorToPoint(s, mem, safeGate.insideX, safeGate.insideY, dt, world, dispatch, threatAvoid, true);
+        } else {
+          // Blend 64% toward safe gate/shrine anchor + 36% evasive vector away from Monster
+          // (never backs blindly into dead-end outer forest wall!)
+          let vx = (toAx / toAD) * 0.64 + (awayX / awayD) * 0.36;
+          let vy = (toAy / toAD) * 0.64 + (awayY / awayD) * 0.36;
+          // If Monster stands directly between bot and anchor, add perpendicular juke
+          const dotBlock = (toAx / toAD) * (-awayX / awayD) + (toAy / toAD) * (-awayY / awayD);
+          if (dotBlock > 0.65) {
+            const perpX = -(awayY / awayD) * mem.detourSign;
+            const perpY = (awayX / awayD) * mem.detourSign;
+            vx += perpX * 0.55;
+            vy += perpY * 0.55;
+          }
+          const vm = Math.max(0.001, Math.hypot(vx, vy));
+          this.nav.computeTreeAvoidanceSteer(s.x, s.y, s.radius, vx / vm, vy / vm, this.steerScratch);
+          this.applySmoothSteer(s, mem, this.steerScratch.x, this.steerScratch.y, dt, dispatch, true);
+        }
+      } else {
+        // Clean, unstoppable A* + Gate retreat all the way through the safest Forest Gate into own room onto Bed!
+        // (Does NOT dispatch walkToRoom — avoids moveVec/s.path cancellation bugs!)
+        this.steerSurvivorToPoint(s, mem, r.bed.x, r.bed.y, dt, world, dispatch, threatAvoid, true);
+      }
+    } else if (mem.survivalPhase === 'FOREST_LOOT' && objective) {
       if (s.isHunting) {
         dispatch(s.id, { type: 'toggleHunt' });
       }
-      if (objective.kind === 'pickup') {
-        this.steerSurvivorToPoint(s, mem, objective.x, objective.y, dt, world, dispatch);
+      if (mem.targetSwitchT > 0 || mem.lootPauseT > 0) {
+        this.applySmoothSteer(s, mem, 0, 0, dt, dispatch);
+      } else if (objective.kind === 'pickup') {
+        this.steerSurvivorToPoint(s, mem, objective.x, objective.y, dt, world, dispatch, threatAvoid);
       } else {
         const fc = objective.crate;
         const dCrate = Math.hypot(fc.x - s.x, fc.y - s.y);
-        if (!isPointInForest(s.x, s.y) || dCrate > 115) {
+        if (!inForest || dCrate > 115) {
           const gate = getNearestForestGate(fc.x, fc.y);
           const toGateDx = gate.outsideX - fc.x;
           const toGateDy = gate.outsideY - fc.y;
           const toGateD = Math.max(1, Math.hypot(toGateDx, toGateDy));
-          const standX = fc.x + (toGateDx / toGateD) * 64;
-          const standY = fc.y + (toGateDy / toGateD) * 64;
-          this.steerSurvivorToPoint(s, mem, standX, standY, dt, world, dispatch);
+          // Always position on the gate-facing side of the crate for an instant clean escape!
+          const standX = fc.x + (toGateDx / toGateD) * 60;
+          const standY = fc.y + (toGateDy / toGateD) * 60;
+          this.steerSurvivorToPoint(s, mem, standX, standY, dt, world, dispatch, threatAvoid);
         } else {
           if (mem.crateEngagedId !== fc.id) {
             mem.crateEngagedId = fc.id;
-            mem.crateAimDelayT = 0.38 + this.rng() * 0.34;
+            mem.crateAimDelayT = 0.28 + this.rng() * 0.28;
           }
-          if (dCrate < 44) {
+          if (dCrate < 42) {
             const dx = s.x - fc.x;
             const dy = s.y - fc.y;
             const d = Math.max(1, Math.hypot(dx, dy));
@@ -713,35 +1073,22 @@ export class BotController implements IActorController {
           }
           if (mem.crateAimDelayT <= 0 && s.shootCd <= 0) {
             dispatch(s.id, { type: 'fireShotgun' });
-            if (this.rng() < 0.32) {
-              mem.crateAimDelayT = 0.24 + this.rng() * 0.26;
+            if (this.rng() < 0.25) {
+              mem.crateAimDelayT = 0.22 + this.rng() * 0.22;
             }
           }
         }
       }
-    } else if (!insideOwnRoom) {
-      // Return to claimed room smoothly via the nearest Forest Gate (North, West, or East)
-      if (isPointInForest(s.x, s.y)) {
-        const gate = getNearestForestGate(s.x, s.y);
-        const weave =
-          mem.mood === 'PANIC' ? Math.sin(mem.weaveT * 5.2 + mem.weaveSeed) * 14 : 0;
-        const tx = gate.id === 'north' ? gate.insideX + weave : gate.insideX;
-        const ty = gate.id === 'north' ? gate.insideY : gate.insideY + weave;
-        this.steerSurvivorToPoint(s, mem, tx, ty, dt, world, dispatch);
-      } else if (s.path.length === 0) {
-        mem.steerX = 0;
-        mem.steerY = 0;
-        dispatch(s.id, { type: 'walkToRoom', roomId: r.id });
-      }
-    } else if (mem.mood === 'COWER' && !r.doorBroken) {
-      // Cowering inside besieged room: step nervously back toward bed and glance shakily at door
-      const backX = r.bed.x;
-      const backY = r.bed.y;
-      if (Math.hypot(s.x - backX, s.y - backY) > 20) {
-        this.steerSurvivorToPoint(s, mem, backX, backY, dt, world, dispatch);
+    } else {
+      // SHELTER_DEFEND: inside own room -> settle cleanly on Bed so passive income runs at 100%
+      const distBed = Math.hypot(s.x - r.bed.x, s.y - r.bed.y);
+      if (distBed > 18) {
+        this.steerSurvivorToPoint(s, mem, r.bed.x, r.bed.y, dt, world, dispatch);
       } else {
-        this.applySmoothSteer(s, mem, 0, 0, dt, dispatch);
-        if (mem.glanceCdT <= 0) {
+        if (s.vx !== 0 || s.vy !== 0 || Math.hypot(mem.steerX, mem.steerY) > 0.04) {
+          this.applySmoothSteer(s, mem, 0, 0, dt, dispatch);
+        }
+        if (mem.mood === 'COWER' && !r.doorBroken && mem.glanceCdT <= 0) {
           mem.glanceCdT = 0.55 + this.rng() * 0.45;
           dispatch(s.id, {
             type: 'botMood',
@@ -751,12 +1098,6 @@ export class BotController implements IActorController {
           });
         }
       }
-    } else if (Math.hypot(s.x - r.bed.x, s.y - r.bed.y) > 22 && s.path.length === 0) {
-      mem.steerX = 0;
-      mem.steerY = 0;
-      dispatch(s.id, { type: 'walkToRoom', roomId: r.id });
-    } else if (s.vx !== 0 || s.vy !== 0) {
-      this.applySmoothSteer(s, mem, 0, 0, dt, dispatch);
     }
 
     // Human reaction latency for emergency repair when door takes damage
@@ -770,7 +1111,7 @@ export class BotController implements IActorController {
     if (needsEmergencyRepair) {
       if (!mem.repairPending) {
         mem.repairPending = true;
-        mem.repairReactT = 0.35 + this.rng() * 0.4;
+        mem.repairReactT = 0.30 + this.rng() * 0.35;
       } else if (mem.repairReactT <= 0) {
         mem.repairPending = false;
         dispatch(s.id, { type: 'emergencyRepair' });
@@ -781,135 +1122,190 @@ export class BotController implements IActorController {
 
     if (!econTick) return;
 
-    // 3. Staggered Personality-Driven Economy, Door Repairs & Room/Turret/Bed Upgrades
-    if (!r.doorBroken && r.doorHp < r.doorMaxHp * 0.58) {
+    // =========================================================================
+    // 5. COMPETENT ROOM DEFENSE & ECONOMY SCALING (6 Base Unlocked Slots ONLY!)
+    // =========================================================================
+    if (!r.doorBroken && r.doorHp < r.doorMaxHp * 0.62) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'repair' });
     }
 
-    // Equip Lv.1 Shotgun early so forest crate looting & door defense deal full shotgun damage
-    if (s.gunLv < 1 && s.cash >= Config.GUNS[1].cost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'gun' });
-      return;
+    // Strict Fair AI Bot Rule: only ever consider the 6 base unlocked slots (!sl.locked)
+    const emp = r.slots.findIndex((sl) => !sl.locked && !sl.building);
+    let pr = 0;
+    let tu = 0;
+    let fr = 0;
+    let dr = 0;
+    let oc = 0;
+    for (let i = 0; i < r.slots.length; i++) {
+      const b = r.slots[i].building;
+      if (!b) continue;
+      if (b.kind === 'printer') pr++;
+      else if (b.kind === 'turret') tu++;
+      else if (b.kind === 'frost') fr++;
+      else if (b.kind === 'drone') dr++;
+      else if (b.kind === 'overclock') oc++;
     }
-
-    const emp = r.slots.findIndex((sl) => !sl.building);
-    const pr = r.slots.filter((sl) => sl.building && sl.building.kind === 'printer').length;
-    const tu = r.slots.filter((sl) => sl.building && sl.building.kind === 'turret').length;
-    const fr = r.slots.filter((sl) => sl.building && sl.building.kind === 'frost').length;
-    const dr = r.slots.filter((sl) => sl.building && sl.building.kind === 'drone').length;
-    const oc = r.slots.filter((sl) => sl.building && sl.building.kind === 'overclock').length;
 
     const nextBedCost = Config.BEDS[r.bedLv + 1]?.cost ?? 99999;
     const nextDoorCost = Config.DOORS[r.doorLv + 1]?.cost ?? 99999;
     const nextGunCost = Config.GUNS[s.gunLv + 1]?.cost ?? 99999;
 
-    // Personality bias: Cautious/Nervous prioritize door & defense earlier; Greedy pushes bed/printers
-    if (mem.personality === 'CAUTIOUS' && r.doorLv < 1 && s.cash >= nextDoorCost) {
+    // Step A: Early survival & economy foundation (Bed Lv.1 + Door Lv.1 + Turret #1 + Shotgun Lv.1)
+    if (r.bedLv < 1 && s.cash >= nextBedCost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+      return;
+    }
+    if (r.doorLv < 1 && s.cash >= nextDoorCost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
       return;
     }
+    if (tu < 1 && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
+      return;
+    }
+    if (s.gunLv < 1 && s.cash >= Config.GUNS[1].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'gun' });
+      return;
+    }
+
+    // Step B: Core mid-game ramp (Door Lv.2, Bed Lv.2, Printer #1, Turret #2, Door Lv.3, Bed Lv.3)
     if (mem.personality === 'GREEDY' && r.bedLv < 2 && s.cash >= nextBedCost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
       return;
     }
-
-    if (r.bedLv < 1 && s.cash >= nextBedCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
-    } else if (tu < 1 && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
-      dispatch(s.id, {
-        type: 'buyOrUpgrade',
-        target: 'buildSlot',
-        slotIdx: emp,
-        kind: 'turret',
-      });
-    } else if (r.doorLv < 2 && s.cash >= nextDoorCost) {
+    if (r.doorLv < 2 && s.cash >= nextDoorCost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
-    } else if (r.bedLv < 2 && s.cash >= nextBedCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
-    } else if (pr < 2 && emp !== -1 && s.cash >= Config.PRINTERS[0].cost) {
-      dispatch(s.id, {
-        type: 'buyOrUpgrade',
-        target: 'buildSlot',
-        slotIdx: emp,
-        kind: 'printer',
-      });
-    } else if (tu < 2 && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
-      dispatch(s.id, {
-        type: 'buyOrUpgrade',
-        target: 'buildSlot',
-        slotIdx: emp,
-        kind: 'turret',
-      });
-    } else if (fr < 1 && emp !== -1 && s.cash >= Config.FROST_COILS[0].cost && this.rng() < 0.5) {
-      dispatch(s.id, {
-        type: 'buyOrUpgrade',
-        target: 'buildSlot',
-        slotIdx: emp,
-        kind: 'frost',
-      });
-    } else if (dr < 1 && emp !== -1 && s.cash >= Config.REPAIR_DRONES[0].cost && this.rng() < 0.45) {
-      dispatch(s.id, {
-        type: 'buyOrUpgrade',
-        target: 'buildSlot',
-        slotIdx: emp,
-        kind: 'drone',
-      });
-    } else if (
-      oc < 1 &&
-      pr + tu + fr + dr >= 2 &&
-      emp !== -1 &&
-      s.cash >= Config.OVERCLOCK_NODES[0].cost &&
-      this.rng() < 0.4
-    ) {
-      dispatch(s.id, {
-        type: 'buyOrUpgrade',
-        target: 'buildSlot',
-        slotIdx: emp,
-        kind: 'overclock',
-      });
-    } else if (s.gunLv < 2 && s.cash >= nextGunCost && this.rng() < 0.45) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'gun' });
-    } else {
-      // Upgrade existing turrets, printers, bed, or door logically
-      const turretSlot = r.slots.findIndex(
-        (sl) =>
-          sl.building &&
-          sl.building.kind === 'turret' &&
-          Config.TURRETS[sl.building.lv + 1] &&
-          s.cash >= Config.TURRETS[sl.building.lv + 1].cost,
-      );
-      if (turretSlot !== -1 && this.rng() < 0.55) {
-        dispatch(s.id, { type: 'buyOrUpgrade', target: 'upgradeSlot', slotIdx: turretSlot });
-        return;
-      }
-      const roll = this.rng();
-      if (roll < 0.3 && s.cash >= nextDoorCost) {
-        dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
-      } else if (roll < 0.58 && s.cash >= nextBedCost) {
-        dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
-      } else if (roll < 0.78 && emp !== -1) {
-        const subRoll = this.rng();
-        const kind =
-          subRoll < 0.4
-            ? 'turret'
-            : subRoll < 0.65
-              ? 'printer'
-              : subRoll < 0.82
-                ? 'frost'
-                : 'drone';
-        dispatch(s.id, {
-          type: 'buyOrUpgrade',
-          target: 'buildSlot',
-          slotIdx: emp,
-          kind,
-        });
-      } else {
-        const bi = r.slots.findIndex((sl) => sl.building);
-        if (bi !== -1) {
-          dispatch(s.id, { type: 'buyOrUpgrade', target: 'upgradeSlot', slotIdx: bi });
-        }
-      }
+      return;
     }
+    if (r.bedLv < 2 && s.cash >= nextBedCost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+      return;
+    }
+    if (pr < 1 && emp !== -1 && s.cash >= Config.PRINTERS[0].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'printer' });
+      return;
+    }
+    if (tu < 2 && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
+      return;
+    }
+    if (r.doorLv < 3 && s.cash >= nextDoorCost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
+      return;
+    }
+    if (r.bedLv < 3 && s.cash >= nextBedCost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+      return;
+    }
+
+    // Step C: Fill remaining 6 base slots with balanced defense & income structures
+    if (pr < 2 && emp !== -1 && s.cash >= Config.PRINTERS[0].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'printer' });
+      return;
+    }
+    if (fr < 1 && emp !== -1 && s.cash >= Config.FROST_COILS[0].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'frost' });
+      return;
+    }
+    if (dr < 1 && emp !== -1 && s.cash >= Config.REPAIR_DRONES[0].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'drone' });
+      return;
+    }
+    if (oc < 1 && pr + tu + fr + dr >= 3 && emp !== -1 && s.cash >= Config.OVERCLOCK_NODES[0].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'overclock' });
+      return;
+    }
+    if (emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
+      return;
+    }
+
+    // Step D: Continuous scaling across Door, Bed, Gun, and ALL non-maxed buildings in the 6 base slots
+    const upgradeSlotIdx = this.findBestUpgradeableSlot(r, s.cash, mem.personality);
+    const roll = this.rng();
+
+    // Prioritize keeping Door level competitive against Monster level
+    if (!r.doorBroken && r.doorLv < 5 && s.cash >= nextDoorCost && (r.doorHp < r.doorMaxHp * 0.95 || roll < 0.36)) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
+      return;
+    }
+    if (upgradeSlotIdx !== -1 && roll < 0.72) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'upgradeSlot', slotIdx: upgradeSlotIdx });
+      return;
+    }
+    if (s.cash >= nextBedCost && roll < 0.86) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+      return;
+    }
+    if (s.gunLv < Config.GUNS.length - 1 && s.cash >= nextGunCost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'gun' });
+      return;
+    }
+    if (upgradeSlotIdx !== -1) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'upgradeSlot', slotIdx: upgradeSlotIdx });
+    } else if (s.cash >= nextDoorCost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
+    } else if (s.cash >= nextBedCost) {
+      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+    }
+  }
+
+  private computeApproximateSoundSpot(
+    rx: number,
+    ry: number,
+    rooms: readonly Room[],
+    m: Monster,
+  ): { x: number; y: number } {
+    // Displace target by 50..92px in an imprecise offset direction so sound NEVER grants exact player GPS
+    const baseTheta = this.rng() * TWO_PI;
+    const baseDist = 50 + this.rng() * 42;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const ang = baseTheta + attempt * (Math.PI / 3);
+      const cx = Math.max(
+        Config.WOODS_MIN_X + 24,
+        Math.min(Config.WOODS_MAX_X - 24, rx + Math.cos(ang) * baseDist),
+      );
+      const cy = Math.max(
+        Config.WOODS_MIN_Y + 24,
+        Math.min(Config.WORLD_H - 24, ry + Math.sin(ang) * baseDist),
+      );
+      // Keep out of solid walls or intact locked room interiors
+      if (cx >= 0 && cx < Config.WORLD_W && cy >= 0 && cy < Config.WORLD_H) {
+        const tc = Math.floor(cx / Config.TILE);
+        const tr = Math.floor(cy / Config.TILE);
+        if (
+          tr >= 0 &&
+          tr < this.nav.rows &&
+          tc >= 0 &&
+          tc < this.nav.cols &&
+          this.nav.isTileBlocked(tc, tr, rooms, m, true)
+        ) {
+          continue;
+        }
+        // Avoid picking an offset directly inside a closed room
+        let inClosedRoom = false;
+        for (let ri = 0; ri < rooms.length; ri++) {
+          const rm = rooms[ri];
+          if (
+            !rm.doorBroken &&
+            cx >= rm.x &&
+            cx <= rm.x + rm.w &&
+            cy >= rm.y &&
+            cy <= rm.y + rm.h
+          ) {
+            inClosedRoom = true;
+            break;
+          }
+        }
+        if (inClosedRoom) continue;
+      }
+      return { x: cx, y: cy };
+    }
+    // Safe fallback slightly offset along corridor axis
+    return {
+      x: Math.max(Config.WOODS_MIN_X + 24, Math.min(Config.WOODS_MAX_X - 24, rx + 36)),
+      y: Math.max(Config.WOODS_MIN_Y + 24, Math.min(Config.WORLD_H - 24, ry)),
+    };
   }
 
   private updateMonsterBot(
@@ -919,14 +1315,52 @@ export class BotController implements IActorController {
     world: BotExtendedWorldView,
     dispatch: CommandDispatcher,
   ): void {
-    if (world.phase === 'PREP') return;
+    const aggMult = world.monsterScaling?.aggressionMult ?? 1.0;
+    const bloodMoon = world.nightEvent?.id === 'blood_moon' && world.nightEvent.timer > 0;
+    const baseVisionRange = Math.round(
+      (225 + (aggMult - 0.85) * 65 + (bloodMoon ? 24 : 0)) * (this.monsterRetreat ? 0.82 : 1),
+    );
+    const visionHalfAngle = this.monsterAwareness === 'PATROL' ? 0.58 : 0.68;
 
-    // Reset stuck path (or nudge around Woods trees) if monster barely moved
+    const emitAwareness = (spottedPlayer = false) => {
+      dispatch(m.id, {
+        type: 'monsterAwareness',
+        awarenessState: this.monsterAwareness,
+        visionAngle: this.monsterVisionAngle,
+        visionRange: baseVisionRange,
+        visionHalfAngle,
+        woundedEscapeActive: this.monsterRetreat,
+        playerTargetCooldownT: this.monsterPlayerTargetCooldownT,
+        investigateX: this.monsterAwareness === 'INVESTIGATE' ? this.monsterInvestigateX : undefined,
+        investigateY: this.monsterAwareness === 'INVESTIGATE' ? this.monsterInvestigateY : undefined,
+        spottedPlayer,
+      });
+    };
+
+    if (world.phase === 'PREP') {
+      this.monsterAwareness = 'PATROL';
+      this.monsterRetreat = false;
+      emitAwareness(false);
+      return;
+    }
+
+    this.monsterDetourT = Math.max(0, this.monsterDetourT - dt);
+    if (this.monsterAvoidT > 0) {
+      this.monsterAvoidT = Math.max(0, this.monsterAvoidT - dt);
+      if (this.monsterAvoidT <= 0) this.monsterAvoidRoomId = null;
+    }
+    if (this.monsterPlayerTargetCooldownT > 0) {
+      this.monsterPlayerTargetCooldownT = Math.max(0, this.monsterPlayerTargetCooldownT - dt);
+    }
+
+    // Smooth stuck detection -> tangent detour + fresh A* path (zero instant coordinate snapping!)
     const monsterInForest = isPointInForest(m.x, m.y);
-    if (this.monsterPath.length > 0 || monsterInForest) {
+    if (this.monsterPath.length > 0 || monsterInForest || Math.hypot(m.vx, m.vy) > 0.1) {
       this.monsterStuckT += dt;
-      if (this.monsterStuckT >= 0.45) {
+      if (this.monsterStuckT >= 0.42) {
         if (Math.hypot(m.x - this.monsterLastX, m.y - this.monsterLastY) < 5) {
+          this.monsterDetourSign = this.monsterDetourSign === 1 ? -1 : 1;
+          this.monsterDetourT = 0.45;
           this.monsterPath = [];
         }
         this.monsterLastX = m.x;
@@ -939,134 +1373,309 @@ export class BotController implements IActorController {
       this.monsterLastY = m.y;
     }
 
-    if (m.hp <= m.maxHp * Config.MONSTER_RETREAT_HP_PCT) this.monsterRetreat = true;
-    if (this.monsterRetreat && m.hp >= m.maxHp * 0.72) this.monsterRetreat = false;
-
-    const steerDirect = (tx: number, ty: number) => {
+    // Helper: steer cleanly and rotate directional vision cone toward heading
+    const steerDirect = (tx: number, ty: number, lockVision = false) => {
       const dx = tx - m.x;
       const dy = ty - m.y;
       const d = Math.hypot(dx, dy);
-      if (d > 4) {
-        // Slight perpendicular nudge if obstructed by a Woods tree trunk
-        if (monsterInForest && this.monsterStuckT > 0.25) {
-          const perpX = -dy / d;
-          const perpY = dx / d;
-          const vx = dx / d + perpX * 0.65;
-          const vy = dy / d + perpY * 0.65;
-          const vm = Math.max(0.001, Math.hypot(vx, vy));
-          dispatch(m.id, { type: 'moveVec', dx: vx / vm, dy: vy / vm });
-        } else {
-          dispatch(m.id, { type: 'moveVec', dx: dx / d, dy: dy / d });
-        }
-      } else {
+      if (d <= 4) {
         dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
+        return;
       }
+      let dirX = dx / d;
+      let dirY = dy / d;
+
+      // Smooth tree skirt avoidance in Cursed Forest so Monster physically curves around trunks
+      if (monsterInForest) {
+        this.nav.computeTreeAvoidanceSteer(m.x, m.y, m.radius, dirX, dirY, this.steerScratch);
+        dirX = this.steerScratch.x;
+        dirY = this.steerScratch.y;
+      }
+
+      // Smooth tangent detour if stuck on a corner or tree cluster
+      if (this.monsterDetourT > 0) {
+        const perpX = -dirY * this.monsterDetourSign;
+        const perpY = dirX * this.monsterDetourSign;
+        const vx = dirX * 0.55 + perpX * 0.85;
+        const vy = dirY * 0.55 + perpY * 0.85;
+        const vm = Math.max(0.001, Math.hypot(vx, vy));
+        dirX = vx / vm;
+        dirY = vy / vm;
+      }
+
+      if (!lockVision) {
+        const desiredAng = Math.atan2(dirY, dirX);
+        const turnRate = this.monsterAwareness === 'CHASE' ? 7.5 : 4.2;
+        this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, desiredAng, turnRate * dt);
+      }
+      dispatch(m.id, { type: 'moveVec', dx: dirX, dy: dirY });
     };
 
-    const follow = (tx: number, ty: number) => {
+    const follow = (tx: number, ty: number, lockVision = false) => {
       const targetInForest = isPointInForest(tx, ty);
-      // Direct steering only when Monster & target share the exact same forest wing
-      if (monsterInForest && targetInForest && getForestWing(m.x, m.y) === getForestWing(tx, ty)) {
+      const monsterInHell = m.y >= Config.WORLD_H;
+      const targetInHell = ty >= Config.WORLD_H;
+      // Direct steering only when Monster & target share the exact same forest wing or both in Hell Zone
+      if (
+        (monsterInHell && targetInHell) ||
+        (monsterInForest && targetInForest && getForestWing(m.x, m.y) === getForestWing(tx, ty))
+      ) {
         this.monsterPath = [];
-        steerDirect(tx, ty);
+        steerDirect(tx, ty, lockVision);
         return;
       }
 
-      if (this.monsterPath.length === 0) {
+      const goalShifted = Math.hypot(tx - this.monsterGoalX, ty - this.monsterGoalY) > 36;
+      if (this.monsterPath.length === 0 || goalShifted) {
         this.monsterPath = this.nav.findPath(m.x, m.y, tx, ty, world.rooms, m, true);
+        this.monsterGoalX = tx;
+        this.monsterGoalY = ty;
       }
-      if (this.monsterPath.length > 0) {
+
+      while (this.monsterPath.length > 0) {
         const wp = this.monsterPath[0];
-        const dx = wp.x - m.x;
-        const dy = wp.y - m.y;
-        const d = Math.hypot(dx, dy);
-        if (d < 16) {
+        const reachR = this.monsterPath.length === 1 ? 14 : 20;
+        if (Math.hypot(wp.x - m.x, wp.y - m.y) <= reachR) {
           this.monsterPath.shift();
         } else {
-          dispatch(m.id, { type: 'moveVec', dx: dx / d, dy: dy / d });
+          break;
         }
+      }
+
+      if (this.monsterPath.length > 0) {
+        const wp = this.monsterPath[0];
+        steerDirect(wp.x, wp.y, lockVision);
       } else {
-        steerDirect(tx, ty);
+        steerDirect(tx, ty, lockVision);
       }
     };
 
-    if (world.phase === 'DAY') {
-      if (Math.hypot(m.x - Config.CENTER_X, m.y - Config.CENTER_Y) > 18) {
-        follow(Config.CENTER_X, Config.CENTER_Y);
-      } else {
-        dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
-      }
-      if (m.hp < m.maxHp * 0.45 && m.skills.dash.cd <= 0) {
-        dispatch(m.id, { type: 'useSkill', skill: 'dash' });
-      }
-      return;
-    }
+    // =========================================================================
+    // 1. Wounded Escape Phase (<30% HP -> limp to bottom Hell Zone to heal)
+    //    Strictly respects Hell Zone Heal Cooldown so Monster cannot infinite-heal!
+    // =========================================================================
+    const hellCanHeal = world.hellZone
+      ? world.hellZone.canMonsterHealInHellZone()
+      : (m.hellHealCooldownT ?? 0) <= 0;
+    const hpRatio = m.maxHp > 0 ? m.hp / m.maxHp : 1;
 
-    if (this.monsterRetreat) {
-      if (Math.hypot(m.x - Config.CENTER_X, m.y - Config.CENTER_Y) > 18) {
-        follow(Config.CENTER_X, Config.CENTER_Y);
-      } else {
-        dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
-      }
-      if (m.hp < m.maxHp * 0.45 && m.skills.dash.cd <= 0) {
-        dispatch(m.id, { type: 'useSkill', skill: 'dash' });
-      }
-      return;
-    }
-
-    // Night-Time Hunter Aggression: immediately prioritize exposed survivors within range (or exposed player in woods)
-    let exposedTarget: Survivor | null = null;
-    let exposedDist = Number.POSITIVE_INFINITY;
-    for (const s of world.survivors) {
-      if (!s.alive) continue;
-      const ownRoom = s.roomId !== null ? world.rooms[s.roomId] : null;
-      const safelyInside =
-        ownRoom &&
-        !ownRoom.doorBroken &&
-        s.x >= ownRoom.x + 6 &&
-        s.x <= ownRoom.x + ownRoom.w - 6 &&
-        s.y >= ownRoom.y + 6 &&
-        s.y <= ownRoom.y + ownRoom.h - 6;
-      if (safelyInside) continue;
-      const d = Math.hypot(s.x - m.x, s.y - m.y);
-      // Allow bots in deep forest (>420px away) to loot on Night 1 while Monster pressures castle rooms
-      if (!s.isPlayer && isPointInForest(s.x, s.y) && d > 420 && (world.nightCount ?? 1) <= 1) continue;
-      if (d < exposedDist) {
-        exposedDist = d;
-        exposedTarget = s;
-      }
-    }
-    if (exposedTarget) {
-      if (slow) this.monsterPath = [];
+    if (!this.monsterRetreat && hpRatio <= Config.MONSTER_RETREAT_HP_PCT && hellCanHeal) {
+      this.monsterRetreat = true;
       this.monsterRoomId = null;
-      this.monsterRoamPauseT = 0;
-      this.monsterRetreat = false;
-      follow(exposedTarget.x, exposedTarget.y);
-      if (exposedDist < 220 && m.skills.frenzy.cd <= 0) {
-        dispatch(m.id, { type: 'useSkill', skill: 'frenzy' });
-      } else if (exposedDist > 160 && exposedDist < 420 && m.skills.dash.cd <= 0) {
-        dispatch(m.id, { type: 'useSkill', skill: 'dash' });
+      this.monsterChaseTargetId = null;
+      this.monsterAwareness = 'PATROL';
+      this.monsterInvestigateTimer = 0;
+      this.monsterPath = [];
+    } else if (this.monsterRetreat) {
+      // Exit Wounded Escape once Hell Zone healing finishes/locks onto cooldown OR HP recovers enough
+      if (!hellCanHeal || hpRatio >= 0.66) {
+        this.monsterRetreat = false;
+        this.monsterPath = [];
+        this.monsterPatrolLegT = 2.5;
       }
+    }
+
+    // DAY Phase: retreat underground into the bottom Hell Zone (sheltered from sunlight burn)
+    if (world.phase === 'DAY') {
+      this.monsterAwareness = 'PATROL';
+      this.monsterChaseTargetId = null;
+      this.monsterInvestigateTimer = 0;
+      this.monsterRoomId = null;
+      const inHellShelter = m.y >= Config.WORLD_H + 55;
+      if (!inHellShelter && Math.hypot(m.x - HELL_ZONE_HEAL_X, m.y - HELL_ZONE_HEAL_Y) > 28) {
+        follow(HELL_ZONE_HEAL_X, HELL_ZONE_HEAL_Y);
+      } else {
+        dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
+      }
+      emitAwareness(false);
       return;
     }
 
-    // Acoustic predator instinct: loud Forest Shrine beacons or gunfire during NIGHT draw the Monster!
-    if (world.noiseRipples && world.noiseRipples.length > 0) {
-      let loudest: { x: number; y: number; loudness: number } | null = null;
-      for (let i = 0; i < world.noiseRipples.length; i++) {
-        const rp = world.noiseRipples[i];
-        if (rp.loudness >= 260 && Math.hypot(rp.x - m.x, rp.y - m.y) <= 680) {
-          if (!loudest || rp.loudness > loudest.loudness) {
-            loudest = rp;
-          }
-        }
+    // Active Wounded Escape ("Hunt the Hunter"): limp down toward bottom Hell Zone
+    if (this.monsterRetreat) {
+      this.monsterAwareness = 'PATROL';
+      this.monsterChaseTargetId = null;
+      this.monsterInvestigateTimer = 0;
+      const distToHealSpot = Math.hypot(m.x - HELL_ZONE_HEAL_X, m.y - HELL_ZONE_HEAL_Y);
+      if (distToHealSpot > 28) {
+        follow(HELL_ZONE_HEAL_X, HELL_ZONE_HEAL_Y);
+      } else {
+        // Inside Hell Zone sanctuary — stand still to gradually recover (players can still interrupt!)
+        dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
+        this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, -Math.PI * 0.5, 3.0 * dt);
       }
-      if (loudest && this.monsterRoomId === null) {
-        if (slow) this.monsterPath = [];
-        follow(loudest.x, loudest.y);
+      emitAwareness(false);
+      return;
+    }
+
+    // =========================================================================
+    // 2. TRUE DIRECTIONAL VISION CONE PERCEPTION (No Omniscience!)
+    //    CHASE (!) triggers ONLY when an exposed survivor enters the directional
+    //    vision cone with unobstructed line-of-sight past walls & forest trees.
+    // =========================================================================
+    const isSafelyInRoom = (s: Survivor): boolean => {
+      if (s.roomId === null) return false;
+      const ownRoom = world.rooms[s.roomId];
+      return Boolean(
+        ownRoom &&
+          !ownRoom.doorBroken &&
+          s.x >= ownRoom.x + 6 &&
+          s.x <= ownRoom.x + ownRoom.w - 6 &&
+          s.y >= ownRoom.y + 6 &&
+          s.y <= ownRoom.y + ownRoom.h - 6,
+      );
+    };
+
+    let spottedTarget: Survivor | null = null;
+    let spottedDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < world.survivors.length; i++) {
+      const s = world.survivors[i];
+      if (!s.alive || isSafelyInRoom(s)) continue;
+      const dx = s.x - m.x;
+      const dy = s.y - m.y;
+      const d = Math.hypot(dx, dy);
+      if (d > baseVisionRange) continue;
+
+      const angToTarget = Math.atan2(dy, dx);
+      const angDiff = Math.abs(wrapAngle(angToTarget - this.monsterVisionAngle));
+      const inCone = angDiff <= visionHalfAngle;
+      const bodyBump = d <= 44;
+      if (!inCone && !bodyBump) continue;
+
+      // Must have unobstructed line-of-sight (blocked by Mansion walls, intact doors, and Forest trees!)
+      if (!this.nav.hasLineOfSight(m.x, m.y, s.x, s.y, world.rooms)) continue;
+
+      // Prefer closer visible target (slightly favoring player if equidistant)
+      const weightedDist = s.isPlayer ? d * 0.92 : d;
+      if (weightedDist < spottedDist) {
+        spottedDist = weightedDist;
+        spottedTarget = s;
+      }
+    }
+
+    if (spottedTarget) {
+      this.monsterAwareness = 'CHASE';
+      this.monsterChaseTargetId = spottedTarget.id;
+      this.monsterLastSeenX = spottedTarget.x;
+      this.monsterLastSeenY = spottedTarget.y;
+      this.monsterLoseSightT = 0;
+      this.monsterInvestigateTimer = 0;
+      this.monsterInvestigateSearching = false;
+      this.monsterRoomId = null;
+      this.monsterDoorSiegeT = 0;
+      this.monsterRoamPauseT = 0;
+
+      const aimAng = Math.atan2(spottedTarget.y - m.y, spottedTarget.x - m.x);
+      this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, aimAng, 8.5 * dt);
+      follow(spottedTarget.x, spottedTarget.y, true);
+
+      const trueDist = Math.hypot(spottedTarget.x - m.x, spottedTarget.y - m.y);
+      if (trueDist < 195 && m.skills.frenzy.cd <= 0 && aggMult >= 0.88) {
+        dispatch(m.id, { type: 'useSkill', skill: 'frenzy' });
+      } else if (trueDist > 130 && trueDist < 260 && m.skills.dash.cd <= 0 && aggMult >= 0.95) {
+        dispatch(m.id, { type: 'useSkill', skill: 'dash' });
+      }
+      emitAwareness(spottedTarget.isPlayer);
+      return;
+    }
+
+    // If currently in CHASE but survivor broke LOS around walls/trees:
+    // ONLY check last-seen position — NEVER read hidden survivor coordinates!
+    if (this.monsterAwareness === 'CHASE') {
+      this.monsterLoseSightT += dt;
+      const distLastSeen = Math.hypot(this.monsterLastSeenX - m.x, this.monsterLastSeenY - m.y);
+      if (distLastSeen > 26 && this.monsterLoseSightT < 2.6) {
+        follow(this.monsterLastSeenX, this.monsterLastSeenY);
+        emitAwareness(false);
         return;
       }
+      // Arrived at last-seen spot or search timeout -> drop cleanly to INVESTIGATE (?)
+      this.monsterAwareness = 'INVESTIGATE';
+      this.monsterChaseTargetId = null;
+      this.monsterInvestigateX = this.monsterLastSeenX;
+      this.monsterInvestigateY = this.monsterLastSeenY;
+      this.monsterInvestigateSearching = true;
+      this.monsterInvestigateTimer = 2.6;
+      this.monsterInvestigateBaseAngle = this.monsterVisionAngle;
+      this.monsterPath = [];
     }
+
+    // =========================================================================
+    // 3. APPROXIMATE LOCAL SOUND INVESTIGATION (INVESTIGATE — '?' Yellow)
+    //    Triggered by local gunfire, crate breaks, and Warding Shrines within
+    //    realistic hearing radius (never cross-map!). Moves to offset area.
+    // =========================================================================
+    if (world.noiseRipples && world.noiseRipples.length > 0) {
+      let bestRipple: { x: number; y: number; loudness: number; key: string } | null = null;
+      let bestScore = -1;
+      for (let i = 0; i < world.noiseRipples.length; i++) {
+        const rp = world.noiseRipples[i];
+        // Ignore nearly-faded ripples
+        if (rp.life < rp.maxLife * 0.35) continue;
+        // Realistic local hearing radius (capped at 350px — zero cross-map omniscience!)
+        const hearRadius = Math.min(350, Math.max(175, rp.loudness * 1.08));
+        const d = Math.hypot(rp.x - m.x, rp.y - m.y);
+        if (d > hearRadius) continue;
+
+        const rKey = `${Math.round(rp.x / 16)},${Math.round(rp.y / 16)},${Math.round(rp.loudness)}`;
+        if (rKey === this.monsterLastHeardRippleKey) continue;
+
+        const score = rp.loudness - d * 0.45;
+        if (score > bestScore) {
+          bestScore = score;
+          bestRipple = { x: rp.x, y: rp.y, loudness: rp.loudness, key: rKey };
+        }
+      }
+
+      if (bestRipple && (this.monsterRoomId === null || this.monsterDoorSiegeT < 1.2)) {
+        const approx = this.computeApproximateSoundSpot(bestRipple.x, bestRipple.y, world.rooms, m);
+        this.monsterLastHeardRippleKey = bestRipple.key;
+        this.monsterAwareness = 'INVESTIGATE';
+        this.monsterInvestigateX = approx.x;
+        this.monsterInvestigateY = approx.y;
+        this.monsterInvestigateSearching = false;
+        this.monsterInvestigateTimer = 7.0; // Max travel + search window
+        this.monsterRoomId = null;
+        this.monsterDoorSiegeT = 0;
+        this.monsterPath = [];
+      }
+    }
+
+    if (this.monsterAwareness === 'INVESTIGATE') {
+      this.monsterInvestigateTimer -= dt;
+      const distInv = Math.hypot(this.monsterInvestigateX - m.x, this.monsterInvestigateY - m.y);
+
+      if (!this.monsterInvestigateSearching) {
+        if (distInv > 26 && this.monsterInvestigateTimer > 2.4) {
+          follow(this.monsterInvestigateX, this.monsterInvestigateY);
+          emitAwareness(false);
+          return;
+        }
+        // Reached approximate sound area -> pause briefly & sweep vision cone
+        this.monsterInvestigateSearching = true;
+        this.monsterInvestigateTimer = Math.min(this.monsterInvestigateTimer, 2.8);
+        this.monsterInvestigateBaseAngle = this.monsterVisionAngle;
+      }
+
+      if (this.monsterInvestigateTimer > 0) {
+        dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
+        const sweepOffset = Math.sin((2.8 - this.monsterInvestigateTimer) * 2.5) * 0.85;
+        this.monsterVisionAngle = wrapAngle(this.monsterInvestigateBaseAngle + sweepOffset);
+        emitAwareness(false);
+        return;
+      }
+
+      // Saw nobody after brief search -> drop back to PATROL and move on
+      this.monsterAwareness = 'PATROL';
+      this.monsterInvestigateSearching = false;
+      this.monsterPath = [];
+      this.monsterPatrolLegT = 3.5;
+    }
+
+    // =========================================================================
+    // 4. PATROL & 60/40 NIGHT ROOM PRESSURE (with Player-Target Cooldown)
+    // =========================================================================
+    this.monsterAwareness = 'PATROL';
 
     const validRoom = (id: number) => {
       const r = world.rooms[id];
@@ -1077,29 +1686,63 @@ export class BotController implements IActorController {
       );
     };
 
-    if (this.monsterAvoidT > 0) {
-      this.monsterAvoidT = Math.max(0, this.monsterAvoidT - dt);
-      if (this.monsterAvoidT <= 0) this.monsterAvoidRoomId = null;
-    }
+    const getRoomOwner = (r: Room): Survivor | undefined =>
+      world.survivors.find((s) => s.id === r.ownerId && s.alive);
 
-    if (this.monsterRoamPauseT > 0) {
+    // Brief roam/patrol leg between sieges across mansion corridors & forest wings
+    if (this.monsterPatrolLegT > 0 || this.monsterRoamPauseT > 0) {
+      this.monsterPatrolLegT = Math.max(0, this.monsterPatrolLegT - dt);
       this.monsterRoamPauseT = Math.max(0, this.monsterRoamPauseT - dt);
-      if (Math.hypot(m.x - Config.CENTER_X, m.y - Config.CENTER_Y) > 48) {
-        follow(Config.CENTER_X, Config.CENTER_Y);
+      const wp = MONSTER_PATROL_WAYPOINTS[this.monsterPatrolIdx % MONSTER_PATROL_WAYPOINTS.length];
+      if (Math.hypot(wp.x - m.x, wp.y - m.y) <= 34) {
+        this.monsterPatrolIdx = (this.monsterPatrolIdx + 1) % MONSTER_PATROL_WAYPOINTS.length;
+        this.monsterPath = [];
       } else {
-        dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
+        follow(wp.x, wp.y);
       }
+      emitAwareness(false);
       return;
     }
 
+    // Helper: break off current door siege and enforce Player-Target Cooldown when leaving Player's door
+    const breakOffCurrentRoom = (triggerHiss: boolean) => {
+      if (this.monsterRoomId === null) return;
+      const prevRoom = world.rooms[this.monsterRoomId];
+      const prevOwner = prevRoom ? getRoomOwner(prevRoom) : undefined;
+      if (triggerHiss) {
+        dispatch(m.id, { type: 'hiss' });
+      }
+      this.monsterAvoidRoomId = this.monsterRoomId;
+      this.monsterAvoidT = 10.0;
+      if (prevOwner?.isPlayer || this.monsterPressuredPlayerRoom) {
+        // Enforce Player-Target Cooldown so Monster MUST patrol & pressure AI rooms before returning!
+        const baseCd = 23.0 / Math.max(0.85, Math.min(1.22, aggMult));
+        this.monsterPlayerTargetCooldownT = Math.max(18, Math.min(28, baseCd + this.rng() * 4));
+      }
+      this.monsterPressuredPlayerRoom = false;
+      this.monsterRoomId = null;
+      this.monsterDoorSiegeT = 0;
+      this.monsterPath = [];
+      this.monsterEngagedHp = m.hp;
+      // Pick next patrol waypoint away from current door
+      this.monsterPatrolIdx = (this.monsterPatrolIdx + 1 + Math.floor(this.rng() * 2)) % MONSTER_PATROL_WAYPOINTS.length;
+      this.monsterPatrolLegT = 3.2 + this.rng() * 2.0;
+    };
+
     if (slow) {
-      // Smart Retargeting: commit harder to breaking weak L1/L2 doors, break off fortified doors after >38% max HP loss
-      if (this.monsterRoomId !== null && shouldRetargetDoor(this.monsterEngagedHp, m.hp, m.maxHp)) {
-        const curRoom = world.rooms[this.monsterRoomId];
-        const weakDoorAlmostBroken = Boolean(
-          curRoom && !curRoom.doorBroken && curRoom.doorLv <= 1 && curRoom.doorHp < curRoom.doorMaxHp * 0.72,
-        );
-        if (weakDoorAlmostBroken) {
+      // Check turret-repel (>24% max HP lost at this door) OR siege window timeout
+      const curRoom = this.monsterRoomId !== null ? world.rooms[this.monsterRoomId] : null;
+      const weakDoorAlmostBroken = Boolean(
+        curRoom && !curRoom.doorBroken && curRoom.doorLv <= 1 && curRoom.doorHp < curRoom.doorMaxHp * 0.55,
+      );
+      const maxSiegeWindow = 10.5 + aggMult * 1.5;
+
+      if (
+        this.monsterRoomId !== null &&
+        (shouldRetargetDoor(this.monsterEngagedHp, m.hp, m.maxHp) ||
+          this.monsterDoorSiegeT >= maxSiegeWindow)
+      ) {
+        if (weakDoorAlmostBroken && this.monsterDoorSiegeT < maxSiegeWindow + 3.0) {
           if (m.skills.roar.cd <= 0) {
             dispatch(m.id, { type: 'useSkill', skill: 'roar' });
           }
@@ -1108,69 +1751,108 @@ export class BotController implements IActorController {
           const otherRoomsExist = world.rooms.some(
             (r) => r.id !== this.monsterRoomId && validRoom(r.id),
           );
-          const shouldBreakOff = otherRoomsExist ? this.rng() < 0.72 : this.rng() < 0.32;
-          if (shouldBreakOff) {
-            dispatch(m.id, { type: 'hiss' });
-            this.monsterAvoidRoomId = this.monsterRoomId;
-            this.monsterAvoidT = 7.5;
-            this.monsterRoamPauseT = 1.4;
-            this.monsterRoomId = null;
-            this.monsterPath = [];
-            this.monsterEngagedHp = m.hp;
+          if (otherRoomsExist || this.monsterDoorSiegeT >= maxSiegeWindow) {
+            breakOffCurrentRoom(true);
+            emitAwareness(false);
             return;
           }
           if (m.skills.roar.cd <= 0) {
             dispatch(m.id, { type: 'useSkill', skill: 'roar' });
             this.monsterEngagedHp = m.hp;
           } else {
-            this.monsterAvoidRoomId = this.monsterRoomId;
-            this.monsterAvoidT = 6.0;
-            this.monsterRoomId = null;
-            this.monsterPath = [];
+            breakOffCurrentRoom(false);
+            emitAwareness(false);
+            return;
           }
         }
       }
 
+      // Select next siege target using 60/40 Pressure Balance & Player-Target Cooldown
       if (this.monsterRoomId === null || !validRoom(this.monsterRoomId)) {
         const validRooms = world.rooms.filter((r) => validRoom(r.id));
-        const preferred =
-          validRooms.length > 1 && this.monsterAvoidRoomId !== null
-            ? validRooms.filter((r) => r.id !== this.monsterAvoidRoomId)
-            : validRooms;
-
-        let best: number | null = null;
-        let bestScore = -9999;
-        const isFirstNight = (world.nightCount ?? 1) <= 1;
-        for (const r of preferred) {
-          const turrets = r.slots.filter((sl) => sl.building && sl.building.kind === 'turret').length;
-          const distToDoor = Math.hypot(r.door.outX - m.x, r.door.outY - m.y);
-          const owner = world.survivors.find((s) => s.id === r.ownerId);
-          // Avoid deterministically tunneling index 0 (human player) from center spawn on Night 1
-          const night1PlayerGrace =
-            isFirstNight && owner?.isPlayer && distToDoor > 80 && preferred.length > 1 ? -180 : 0;
-          const score =
-            (r.doorBroken ? 220 : 0) -
-            r.doorLv * 30 -
-            turrets * 25 -
-            distToDoor * 0.1 +
-            night1PlayerGrace +
-            (this.rng() - 0.5) * 18;
-          if (score > bestScore) {
-            bestScore = score;
-            best = r.id;
+        let playerRoom: Room | null = null;
+        const aiRooms: Room[] = [];
+        for (let i = 0; i < validRooms.length; i++) {
+          const r = validRooms[i];
+          const owner = getRoomOwner(r);
+          if (owner?.isPlayer) {
+            playerRoom = r;
+          } else {
+            aiRooms.push(r);
           }
         }
-        this.monsterRoomId = best;
+
+        const pickBestAiRoom = (): Room | null => {
+          const pool =
+            aiRooms.length > 1 && this.monsterAvoidRoomId !== null
+              ? aiRooms.filter((r) => r.id !== this.monsterAvoidRoomId)
+              : aiRooms;
+          let bestRm: Room | null = null;
+          let bestScore = -9999;
+          for (let i = 0; i < pool.length; i++) {
+            const r = pool[i];
+            let turrets = 0;
+            for (let si = 0; si < r.slots.length; si++) {
+              if (r.slots[si].building?.kind === 'turret') turrets++;
+            }
+            const distToDoor = Math.hypot(r.door.outX - m.x, r.door.outY - m.y);
+            const score =
+              (r.doorBroken ? 120 : 0) -
+              r.doorLv * 26 -
+              turrets * 22 -
+              distToDoor * 0.08 +
+              (this.rng() - 0.5) * 28;
+            if (score > bestScore) {
+              bestScore = score;
+              bestRm = r;
+            }
+          }
+          return bestRm;
+        };
+
+        let chosen: Room | null = null;
+        const playerEligible =
+          playerRoom !== null &&
+          this.monsterPlayerTargetCooldownT <= 0 &&
+          (aiRooms.length === 0 || playerRoom.id !== this.monsterAvoidRoomId);
+
+        if (playerEligible && aiRooms.length > 0) {
+          // 60/40 Pressure Balance: ~60% primary tension on Player when off cooldown, ~40% on AI Survivors
+          chosen = this.rng() < 0.60 ? playerRoom : pickBestAiRoom();
+        } else if (aiRooms.length > 0) {
+          // Player-Target Cooldown active (or avoided) -> MUST pressure AI Survivor rooms!
+          chosen = pickBestAiRoom();
+        } else if (playerRoom) {
+          // Only Player room remains alive
+          chosen = playerRoom;
+        }
+
+        this.monsterRoomId = chosen ? chosen.id : null;
+        this.monsterPressuredPlayerRoom = Boolean(chosen && playerRoom && chosen.id === playerRoom.id);
         this.monsterEngagedHp = m.hp;
+        this.monsterDoorSiegeT = 0;
         this.monsterPath = [];
       }
     }
 
     if (this.monsterRoomId !== null) {
       const r = world.rooms[this.monsterRoomId];
-      const owner = world.survivors.find((s) => s.id === r.ownerId && s.alive);
-      if (r.doorBroken && owner) {
-        follow(owner.x, owner.y);
+      if (!r || !validRoom(r.id)) {
+        this.monsterRoomId = null;
+        emitAwareness(false);
+        return;
+      }
+
+      if (r.doorBroken) {
+        // Walk into the breached room center to visually inspect (no omniscient GPS if occupant fled!)
+        const checkX = r.x + r.w * 0.5;
+        const checkY = r.y + r.h * 0.5;
+        if (Math.hypot(checkX - m.x, checkY - m.y) > 24) {
+          follow(checkX, checkY);
+        } else {
+          // Breached room is empty -> break off and patrol
+          breakOffCurrentRoom(false);
+        }
       } else {
         const doorDx = Math.max(0, Math.abs(m.x - r.door.x) - Config.TILE * 0.5);
         const doorDy = Math.max(0, Math.abs(m.y - r.door.y) - Config.TILE);
@@ -1178,13 +1860,28 @@ export class BotController implements IActorController {
         if (doorBoxDist > m.radius + 32) {
           follow(r.door.outX, r.door.outY);
         } else {
+          // Actively sieging door -> face the door & accumulate siege window timer
+          this.monsterDoorSiegeT += dt;
+          const doorAng = Math.atan2(r.door.y - m.y, r.door.x - m.x);
+          this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, doorAng, 6.0 * dt);
           dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
-          if (m.skills.frenzy.cd <= 0) {
+          if (m.skills.frenzy.cd <= 0 && aggMult >= 0.90) {
             dispatch(m.id, { type: 'useSkill', skill: 'frenzy' });
           }
         }
       }
+    } else {
+      // No occupied rooms available -> patrol corridors & forest wings
+      const wp = MONSTER_PATROL_WAYPOINTS[this.monsterPatrolIdx % MONSTER_PATROL_WAYPOINTS.length];
+      if (Math.hypot(wp.x - m.x, wp.y - m.y) <= 34) {
+        this.monsterPatrolIdx = (this.monsterPatrolIdx + 1) % MONSTER_PATROL_WAYPOINTS.length;
+        this.monsterPath = [];
+      } else {
+        follow(wp.x, wp.y);
+      }
     }
+
+    emitAwareness(false);
   }
 }
 

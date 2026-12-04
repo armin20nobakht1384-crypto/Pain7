@@ -38,10 +38,11 @@ export function drawSummoningCircleVfx(ctx: CanvasRenderingContext2D, _t: number
 }
 
 export function drawRoomOverlays(
-  ctx: CanvasRenderingContext2D, rooms: readonly Room[], _t: number, mode: GameMode, playerRole: Role,
+  ctx: CanvasRenderingContext2D, rooms: readonly Room[], t: number, mode: GameMode, playerRole: Role,
   pSurv: Survivor | null | undefined, selTarget: DrawerTarget | null, previewKind: BuildingKind | null, f: CameraFrustum,
 ): void {
   const pRid = pSurv ? pSurv.roomId : null, selIdx = selTarget?.type === 'slot' ? selTarget.idx : -1;
+  const pulse = 0.5 + 0.5 * Math.sin(t * 4.5);
   ctx.lineWidth = 1;
   for (const r of rooms) {
     if (!isRectInFrustum(r.x, r.y, r.w, r.h, f)) continue;
@@ -49,7 +50,77 @@ export function drawRoomOverlays(
     const previewSet = new Set<number>(isMine && selIdx >= 0 && (previewKind === 'overclock' || r.slots[selIdx]?.building?.kind === 'overclock') ? getOrthogonalSlotIndices(selIdx) : []);
     for (let i = 0; i < r.slots.length; i++) {
       const sl = r.slots[i], sel = isMine && selIdx === i, syn = isMine && previewSet.has(i), boost = isMine ? getSlotOverclockBonus(r, i, true) : 0;
-      if (!sl.building) {
+      const unlockFlash = sl.unlockFlash ?? 0;
+      if (unlockFlash > 0) {
+        const exp = (1 - unlockFlash) * 14;
+        ctx.save();
+        ctx.fillStyle = `rgba(52, 211, 153, ${(unlockFlash * 0.42).toFixed(3)})`;
+        ctx.fillRect(sl.x - 18 - exp * 0.3, sl.y - 18 - exp * 0.3, 36 + exp * 0.6, 36 + exp * 0.6);
+        ctx.strokeStyle = `rgba(167, 243, 208, ${Math.min(1, unlockFlash * 1.15).toFixed(3)})`;
+        ctx.lineWidth = 2.2;
+        ctx.strokeRect(sl.x - 18 - exp, sl.y - 18 - exp, 36 + exp * 2, 36 + exp * 2);
+        ctx.restore();
+      }
+      if (sl.locked) {
+        const s = isMine ? 18 : 15;
+        const cost = sl.unlockCost ?? Config.SLOT_UNLOCK_EMERALD_COST;
+        ctx.save();
+        ctx.fillStyle = sel ? 'rgba(16, 185, 129, 0.28)' : isMine ? `rgba(6, 78, 59, ${(0.34 + pulse * 0.08).toFixed(3)})` : 'rgba(6, 78, 59, 0.22)';
+        ctx.fillRect(sl.x - s, sl.y - s, s * 2, s * 2);
+        ctx.strokeStyle = sel ? '#6ee7b7' : isMine ? `rgba(52, 211, 153, ${(0.72 + pulse * 0.22).toFixed(3)})` : 'rgba(52, 211, 153, 0.38)';
+        ctx.lineWidth = sel ? 2 : isMine ? 1.4 : 1;
+        ctx.strokeRect(sl.x - s, sl.y - s, s * 2, s * 2);
+
+        // Crisp emerald-tinted padlock icon
+        const lockCenterY = isMine ? sl.y - 4.5 : sl.y - 2.5;
+        const bodyW = isMine ? 11 : 9;
+        const bodyH = isMine ? 8.5 : 7;
+        const shackleR = isMine ? 3.8 : 3.0;
+        ctx.strokeStyle = isMine ? '#a7f3d0' : '#6ee7b7';
+        ctx.lineWidth = isMine ? 1.7 : 1.3;
+        ctx.beginPath();
+        ctx.arc(sl.x, lockCenterY - bodyH * 0.42, shackleR, Math.PI, 0);
+        ctx.stroke();
+
+        ctx.fillStyle = isMine ? '#10b981' : '#059669';
+        ctx.strokeStyle = '#022c22';
+        ctx.lineWidth = 1;
+        ctx.fillRect(sl.x - bodyW / 2, lockCenterY - bodyH * 0.42, bodyW, bodyH);
+        ctx.strokeRect(sl.x - bodyW / 2, lockCenterY - bodyH * 0.42, bodyW, bodyH);
+
+        // Keyhole dot + slit
+        ctx.fillStyle = '#022c22';
+        ctx.beginPath();
+        ctx.arc(sl.x, lockCenterY - 0.5, isMine ? 1.4 : 1.1, 0, 6.283);
+        ctx.fill();
+        ctx.fillRect(sl.x - 0.7, lockCenterY, 1.4, isMine ? 2.6 : 2.0);
+
+        // Crisp Emerald unlock cost label along bottom of slot (readable on 9:16 mobile)
+        if (isMine || r.ownerId === null) {
+          ctx.fillStyle = 'rgba(2, 44, 34, 0.84)';
+          ctx.fillRect(sl.x - s + 2, sl.y + s - 12, s * 2 - 4, 10.5);
+          const gemX = sl.x - 5.5;
+          const gemY = sl.y + s - 6.8;
+          ctx.fillStyle = '#34d399';
+          ctx.strokeStyle = '#d1fae5';
+          ctx.lineWidth = 0.85;
+          ctx.beginPath();
+          ctx.moveTo(gemX, gemY - 3.6);
+          ctx.lineTo(gemX + 3.2, gemY);
+          ctx.lineTo(gemX, gemY + 3.6);
+          ctx.lineTo(gemX - 3.2, gemY);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#ecfdf5';
+          ctx.font = 'bold 9.5px monospace';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`${cost}`, gemX + 5.2, gemY + 0.5);
+        }
+        ctx.restore();
+      } else if (!sl.building) {
         const s = isMine ? 18 : 14;
         ctx.strokeStyle = sel ? '#38bdf8' : syn || boost > 0 ? '#fde047' : isMine ? 'rgba(251,191,36,0.5)' : 'rgba(255,255,255,0.18)';
         ctx.strokeRect(sl.x - s, sl.y - s, s * 2, s * 2);

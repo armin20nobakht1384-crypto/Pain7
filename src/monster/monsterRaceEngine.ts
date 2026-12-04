@@ -40,7 +40,10 @@ export interface MonsterRaceEngineCallbacks {
   spawnParticles: (x: number, y: number, col: string, count: number, speed: number) => void;
   spawnFloat: (x: number, y: number, text: string, col: string) => void;
   addShockwave: (x: number, y: number, maxR: number, col: string) => void;
-  playSound: (sound: 'bang' | 'breach' | 'roar' | 'cash' | 'click', intensity?: number) => void;
+  playSound: (
+    sound: 'bang' | 'breach' | 'roar' | 'cash' | 'click' | 'clawWindup',
+    intensity?: number,
+  ) => void;
   addShake: (amount: number) => void;
   onEventFeed?: (text: string, tone: 'danger' | 'warn' | 'info') => void;
   onBanner?: (text: string, tone: 'prep' | 'night' | 'day' | '') => void;
@@ -200,8 +203,12 @@ export class MonsterRaceEngine {
   mana: number = MANA_CONFIG.maxMana;
   readonly maxMana: number = MANA_CONFIG.maxMana;
 
-  // Blood Lycan active timers
+  // Blood Lycan active timers & telegraphed physical leap state
   hunterLeapTimer = 0;
+  hunterLeapWindup = 0;
+  private hunterLeapDirX = 1;
+  private hunterLeapDirY = 0;
+  private hunterLeapSpeed = 0;
   eclipseHowlTimer = 0;
   feralFuryTimer = 0;
 
@@ -216,6 +223,13 @@ export class MonsterRaceEngine {
   emeraldTeleportTargetId: string | null = null;
   emeraldTeleportTargetX = 0;
   emeraldTeleportTargetY = 0;
+  emeraldSurgeWindup = 0;
+  emeraldSurgeTimer = 0;
+  private emeraldSurgeDirX = 1;
+  private emeraldSurgeDirY = 0;
+  private emeraldSurgeSpeed = 0;
+  private emeraldSurgeGoalX = 0;
+  private emeraldSurgeGoalY = 0;
 
   invisibilityTimer = 0;
 
@@ -367,6 +381,10 @@ export class MonsterRaceEngine {
     this.clockSec = 0;
 
     this.hunterLeapTimer = 0;
+    this.hunterLeapWindup = 0;
+    this.hunterLeapDirX = 1;
+    this.hunterLeapDirY = 0;
+    this.hunterLeapSpeed = 0;
     this.eclipseHowlTimer = 0;
     this.feralFuryTimer = 0;
 
@@ -380,6 +398,13 @@ export class MonsterRaceEngine {
     this.emeraldTeleportTargetId = null;
     this.emeraldTeleportTargetX = 0;
     this.emeraldTeleportTargetY = 0;
+    this.emeraldSurgeWindup = 0;
+    this.emeraldSurgeTimer = 0;
+    this.emeraldSurgeDirX = 1;
+    this.emeraldSurgeDirY = 0;
+    this.emeraldSurgeSpeed = 0;
+    this.emeraldSurgeGoalX = 0;
+    this.emeraldSurgeGoalY = 0;
     this.invisibilityTimer = 0;
 
     for (let i = 0; i < this._webTraps.length; i++) this._webTraps[i].active = false;
@@ -494,16 +519,29 @@ export class MonsterRaceEngine {
     return this.eclipseHowlTimer;
   }
 
-  /** Speed multiplier from `hunter_leap` (2.5x) and `eclipse_howl` (+20%). */
+  /** True while a telegraphed race surge (Hunter Leap / Emerald Ambush Surge) is physically traversing. */
+  isPhysicallySurging(): boolean {
+    return (
+      (this.hunterLeapTimer > 0 && this.hunterLeapWindup <= 0) ||
+      (this.emeraldSurgeTimer > 0 && this.emeraldSurgeWindup <= 0)
+    );
+  }
+
+  /** True while coiling/telegraphing a race lunge before the physical dash launches. */
+  isTelegraphingSurge(): boolean {
+    return this.hunterLeapWindup > 0 || this.emeraldSurgeWindup > 0;
+  }
+
+  /** Speed multiplier from `eclipse_howl` (+20%) and modest assist during active leap. */
   getMoveSpeedMultiplier(): number {
+    if (this.isTelegraphingSurge()) return 0.35;
     let mult = 1;
     if (this.eclipseHowlTimer > 0) {
       const bonus = Number(MONSTER_RACES.blood_lycan.abilities[1].params.speedBonusPct) || 20;
       mult *= 1 + bonus / 100;
     }
-    if (this.hunterLeapTimer > 0) {
-      const burst = Number(MONSTER_RACES.blood_lycan.abilities[0].params.burstSpeedMult) || 2.5;
-      mult *= burst;
+    if (this.hunterLeapTimer > 0 && this.hunterLeapWindup <= 0) {
+      mult *= 1.25;
     }
     return mult;
   }
@@ -895,23 +933,24 @@ export class MonsterRaceEngine {
   ): MonsterRaceActionResult {
     this.commitCostAndCooldown(def, slotIndex);
     const dashDist = Number(def.params.dashDistancePx) || 165;
-    const dur = Number(def.params.burstDurationSec) || 0.26;
-    this.hunterLeapTimer = dur;
+    const travelDur = Math.max(0.32, Number(def.params.burstDurationSec) || 0.34);
 
     const mag = Math.hypot(monster.vx, monster.vy);
     const dirX = mag > 0.05 ? monster.vx / mag : monster.facing;
     const dirY = mag > 0.05 ? monster.vy / mag : 0;
-    callbacks.moveMonsterWithCollision(dirX * dashDist * 0.65, dirY * dashDist * 0.65);
 
-    monster.afterimages.push({
-      x: monster.x,
-      y: monster.y,
-      facing: monster.facing,
-      a: 0.78,
-    });
-    callbacks.playSound('roar', 0.75);
-    callbacks.addShake(4.5);
-    callbacks.spawnParticles(monster.x, monster.y, '#fb923c', 10, 120);
+    // Telegraphed crouch windup -> smooth collision-traversed leap (zero single-frame jump!)
+    this.hunterLeapWindup = 0.16;
+    this.hunterLeapTimer = travelDur;
+    this.hunterLeapDirX = dirX;
+    this.hunterLeapDirY = dirY;
+    this.hunterLeapSpeed = Math.min(360, dashDist / travelDur);
+    if (Math.abs(dirX) > 0.1) monster.facing = dirX > 0 ? 1 : -1;
+
+    callbacks.playSound('clawWindup', 0.8);
+    callbacks.addShake(3.2);
+    callbacks.addShockwave(monster.x, monster.y, 76, '#fb923c');
+    callbacks.spawnParticles(monster.x, monster.y, '#fb923c', 10, 110);
     callbacks.spawnFloat(monster.x, monster.y - 34, 'HUNTER LEAP!', '#fb923c');
     return {
       ok: true,
@@ -1076,8 +1115,9 @@ export class MonsterRaceEngine {
   }
 
   /**
-   * Executes the Doppelganger's instant teleport to the stunned Emerald Bait victim
-   * during the 3s trigger window.
+   * Executes the Doppelganger's telegraphed physical Ambush Surge toward the stunned
+   * Emerald Bait victim during the 3s trigger window.
+   * Never warps coordinates instantaneously — traverses smoothly with full collision checks.
    */
   triggerEmeraldBaitTeleport(
     monster: Monster | null,
@@ -1102,17 +1142,30 @@ export class MonsterRaceEngine {
       }
     }
 
-    callbacks.spawnParticles(monster.x, monster.y, '#a855f7', 10, 95);
-    monster.x = tx;
-    monster.y = ty;
+    const dx = tx - monster.x;
+    const dy = ty - monster.y;
+    const dist = Math.hypot(dx, dy);
+    const dirX = dist > 1 ? dx / dist : monster.facing;
+    const dirY = dist > 1 ? dy / dist : 0;
+
+    // Launch a readable, physically-traversed high-speed ambush lunge (zero instant warp!)
+    this.emeraldSurgeWindup = 0.16;
+    this.emeraldSurgeTimer = 0.46;
+    this.emeraldSurgeDirX = dirX;
+    this.emeraldSurgeDirY = dirY;
+    this.emeraldSurgeSpeed = 360;
+    this.emeraldSurgeGoalX = tx;
+    this.emeraldSurgeGoalY = ty;
+    if (Math.abs(dirX) > 0.1) monster.facing = dirX > 0 ? 1 : -1;
+
     this.emeraldTeleportWindowTimer = 0;
     this.emeraldTeleportTargetId = null;
 
-    callbacks.playSound('roar', 0.9);
-    callbacks.addShake(6.5);
-    callbacks.addShockwave(tx, ty, 95, '#34d399');
-    callbacks.spawnParticles(tx, ty, '#34d399', 14, 110);
-    callbacks.spawnFloat(tx, ty - 38, 'AMBUSH TELEPORT!', '#34d399');
+    callbacks.playSound('roar', 0.85);
+    callbacks.addShake(5.0);
+    callbacks.addShockwave(monster.x, monster.y, 92, '#34d399');
+    callbacks.spawnParticles(monster.x, monster.y, '#a855f7', 12, 105);
+    callbacks.spawnFloat(monster.x, monster.y - 38, 'AMBUSH SURGE!', '#34d399');
     return {
       ok: true,
       abilityId: 'emerald_bait',
@@ -1315,8 +1368,63 @@ export class MonsterRaceEngine {
     if (this.cooldowns[1] > 0) this.cooldowns[1] = Math.max(0, this.cooldowns[1] - dt);
     if (this.cooldowns[2] > 0) this.cooldowns[2] = Math.max(0, this.cooldowns[2] - dt);
 
-    // 3. Tick active race buff timers
-    if (this.hunterLeapTimer > 0) this.hunterLeapTimer = Math.max(0, this.hunterLeapTimer - dt);
+    // 3. Tick active race buff timers & drive smooth physical surge trajectories
+    if (this.hunterLeapWindup > 0) {
+      this.hunterLeapWindup = Math.max(0, this.hunterLeapWindup - dt);
+      if (this.hunterLeapWindup <= 0 && monster && monster.hp > 0) {
+        callbacks.playSound('roar', 0.72);
+      }
+    } else if (this.hunterLeapTimer > 0) {
+      const stepDt = Math.min(dt, this.hunterLeapTimer);
+      this.hunterLeapTimer = Math.max(0, this.hunterLeapTimer - dt);
+      if (monster && monster.hp > 0 && monster.stunT <= 0) {
+        const step = this.hunterLeapSpeed * stepDt;
+        callbacks.moveMonsterWithCollision(
+          this.hunterLeapDirX * step,
+          this.hunterLeapDirY * step,
+        );
+        if (monster.afterimages.length < 7) {
+          monster.afterimages.push({
+            x: monster.x,
+            y: monster.y,
+            facing: monster.facing,
+            a: 0.72,
+          });
+        }
+      }
+    }
+
+    if (this.emeraldSurgeWindup > 0) {
+      this.emeraldSurgeWindup = Math.max(0, this.emeraldSurgeWindup - dt);
+    } else if (this.emeraldSurgeTimer > 0) {
+      const stepDt = Math.min(dt, this.emeraldSurgeTimer);
+      this.emeraldSurgeTimer = Math.max(0, this.emeraldSurgeTimer - dt);
+      if (monster && monster.hp > 0 && monster.stunT <= 0) {
+        const remDist = Math.hypot(
+          this.emeraldSurgeGoalX - monster.x,
+          this.emeraldSurgeGoalY - monster.y,
+        );
+        if (remDist <= 28) {
+          this.emeraldSurgeTimer = 0;
+        } else {
+          const step = Math.min(remDist - 24, this.emeraldSurgeSpeed * stepDt);
+          if (step > 0.1) {
+            callbacks.moveMonsterWithCollision(
+              this.emeraldSurgeDirX * step,
+              this.emeraldSurgeDirY * step,
+            );
+            if (monster.afterimages.length < 7) {
+              monster.afterimages.push({
+                x: monster.x,
+                y: monster.y,
+                facing: monster.facing,
+                a: 0.74,
+              });
+            }
+          }
+        }
+      }
+    }
     if (this.eclipseHowlTimer > 0) {
       this.eclipseHowlTimer = Math.max(0, this.eclipseHowlTimer - dt);
       if (monster && monster.hp > 0 && this.eclipseHowlTimer > 0) {

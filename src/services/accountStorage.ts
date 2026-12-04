@@ -4,6 +4,7 @@ import {
   BLOOD_OFFERINGS,
   GACHA_CRATES,
   MENU_BLACK_MARKET_CONVERSIONS,
+  NIGHTMARE_COSMETIC_MILESTONES,
   ROOM_UPGRADE_MAX_LEVEL,
   SOUL_SHARD_VALUES,
   calculateBloodKeysReward,
@@ -16,6 +17,7 @@ import {
   getNextRoomUpgradeInfo,
   getNightmareCosmeticById,
   getNightmareProgress,
+  getNightmareXpForNextLevel,
   getRoomUpgradeItemById,
   getRoomUpgradeMaxAllowedLevel,
   getSoulShardIapPackById,
@@ -1651,6 +1653,65 @@ export class AccountStorageService {
     } catch {
       return { ok: false, error: 'Corrupted or invalid save code.' };
     }
+  }
+
+  // ============================================================================
+  // Playtest & Balance Sandbox Helpers (Lv.1–30, Currencies, Clean Lv.1 Reset)
+  // ============================================================================
+
+  setSandboxLevel(rawLevel: number): PlayerProfile {
+    const current = this.getProfile();
+    const targetLevel = Math.max(
+      1,
+      Math.min(30, Math.round(Number.isFinite(rawLevel) ? rawLevel : 1)),
+    );
+
+    let targetNightmareXp = 0;
+    for (let lv = 1; lv < targetLevel; lv++) {
+      targetNightmareXp += getNightmareXpForNextLevel(lv);
+    }
+
+    const milestoneIds = new Set(NIGHTMARE_COSMETIC_MILESTONES.map((c) => c.id));
+    const unlockedMilestones = new Set(
+      getUnlockedCosmeticsForLevel(targetLevel).map((c) => c.id),
+    );
+    const filteredCosmetics = current.unlockedCosmeticIds.filter(
+      (id) => !milestoneIds.has(id) || unlockedMilestones.has(id),
+    );
+    const unlockedCosmeticIds = Array.from(
+      new Set([...filteredCosmetics, ...unlockedMilestones]),
+    );
+
+    return this.saveProfile({
+      ...current,
+      level: targetLevel,
+      xp: 0,
+      nightmareXp: targetNightmareXp,
+      unlockedCosmeticIds,
+    });
+  }
+
+  adjustSandboxCurrency(
+    currency: 'soulShards' | 'bloodKeys' | 'emeralds',
+    delta: number,
+  ): PlayerProfile {
+    const current = this.getProfile();
+    const safeDelta = Number.isFinite(delta) ? Math.round(delta) : 0;
+    const nextValue = Math.max(0, Math.min(999_999, current[currency] + safeDelta));
+    return this.saveProfile({
+      ...current,
+      [currency]: nextValue,
+    });
+  }
+
+  resetSandboxProfile(): PlayerProfile {
+    const current = this.getProfile();
+    const fresh = createDefaultProfile();
+    return this.saveProfile({
+      ...fresh,
+      callsign: current.callsign,
+      avatarId: current.avatarId,
+    });
   }
 }
 

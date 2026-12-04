@@ -254,6 +254,8 @@ export class Renderer25D {
     ctx.translate(-this.cam.x + shkX, -this.cam.y + shkY);
     this.drawFloorAndWalls(ctx, f);
     this.engine.hellZone.renderFloor(ctx, f, this.engine.time);
+    this.drawMonsterBloodTrail(ctx, f);
+    this.drawMonsterVisionCone(ctx, f);
     drawSummoningCircleVfx(ctx, this.engine.time, this.engine.mode, this.engine.phase, this.engine.phaseTimer, f);
     drawRoomOverlays(ctx, this.engine.rooms, this.engine.time, this.engine.mode, this.engine.playerRole, pSurv, this.engine.selectedDrawerTarget, this.engine.previewBuildKind, f);
     this.drawDoorwayDangerZones(ctx, f);
@@ -1120,7 +1122,24 @@ export class Renderer25D {
     for (const r of this.engine.rooms) {
       if (!isRectInFrustum(r.x - 24, r.y - 24, r.w + 48, r.h + 48, f)) continue;
       const isPowerCut = r.powerCutT > 0;
-      this.drawBox(ctx, r.bed.x, r.bed.y, 44, 26, r.ownerId ? '#1e3a5f' : '#1e293b', '#94a3b8', `BED L${r.bedLv + 1}`, '#e2e8f0');
+      if (r.isRuined) {
+        ctx.fillStyle = 'rgba(12, 10, 9, 0.36)';
+        ctx.fillRect(r.x + 6, r.y + 6, r.w - 12, r.h - 12);
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.28)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(r.x + 8, r.y + 8, r.w - 16, r.h - 16);
+      }
+      this.drawBox(
+        ctx,
+        r.bed.x,
+        r.bed.y,
+        44,
+        26,
+        r.isRuined ? '#1c1917' : r.ownerId ? '#1e3a5f' : '#1e293b',
+        r.isRuined ? '#78716c' : '#94a3b8',
+        r.isRuined ? 'RUINED' : `BED L${r.bedLv + 1}`,
+        r.isRuined ? '#fbbf24' : '#e2e8f0',
+      );
       const bm = r.blackMarketPos;
       this.drawBox(ctx, bm.x, bm.y, 28, 28, r.blackMarketRepaired ? '#6d28d9' : '#475569', r.blackMarketRepaired ? '#c4b5fd' : '#94a3b8', r.blackMarketRepaired ? 'MKT' : 'RUIN', '#f8fafc');
       this.drawProceduralDoor(ctx, r, t);
@@ -1167,6 +1186,78 @@ export class Renderer25D {
         ctx.fillStyle = sparkJitter > 0 ? '#fde047' : '#22d3ee';
         ctx.font = 'bold 9px monospace';
         ctx.fillText('NO PWR', rcx, rcy - 20);
+      }
+    }
+    this.drawUnclaimedProps(ctx, t, f);
+    ctx.lineWidth = 1;
+  }
+
+  private drawUnclaimedProps(ctx: CanvasRenderingContext2D, t: number, f: CameraFrustum): void {
+    const props = this.engine.unclaimedProps;
+    if (!props || props.length === 0) return;
+    for (let i = 0; i < props.length; i++) {
+      const pr = props[i];
+      if (pr.broken || pr.hp <= 0) continue;
+      if (!isRectInFrustum(pr.x - 32, pr.y - 32, 64, 64, f)) continue;
+
+      const flash = pr.hitT > 0;
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.48)';
+      ctx.beginPath();
+      ctx.ellipse(pr.x, pr.y + 12, 16, 6, 0, 0, TWO_PI);
+      ctx.fill();
+
+      if (pr.kind === 'faulty_generator') {
+        const pulse = 0.3 + 0.25 * Math.sin(t * 11 + pr.id);
+        ctx.fillStyle = `rgba(56, 189, 248, ${pulse.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(pr.x, pr.y, 21, 0, TWO_PI);
+        ctx.fill();
+
+        ctx.fillStyle = flash ? '#f8fafc' : '#1e293b';
+        ctx.strokeStyle = flash ? '#fde047' : '#38bdf8';
+        ctx.lineWidth = 1.6;
+        ctx.fillRect(pr.x - 14, pr.y - 12, 28, 24);
+        ctx.strokeRect(pr.x - 14, pr.y - 12, 28, 24);
+
+        // Copper stator coils + crackling cyan arc
+        ctx.fillStyle = '#b45309';
+        ctx.fillRect(pr.x - 10, pr.y - 7, 7, 14);
+        ctx.fillRect(pr.x + 3, pr.y - 7, 7, 14);
+        ctx.strokeStyle = Math.sin(t * 28) > 0 ? '#7dd3fc' : '#fde047';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(pr.x - 7, pr.y - 4);
+        ctx.lineTo(pr.x, pr.y - (Math.sin(t * 34) > 0 ? 9 : 1));
+        ctx.lineTo(pr.x + 7, pr.y - 4);
+        ctx.stroke();
+
+        ctx.fillStyle = '#bae6fd';
+        ctx.font = 'bold 8px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('GEN', pr.x, pr.y + 9);
+      } else {
+        ctx.fillStyle = flash ? '#fef3c7' : '#78350f';
+        ctx.strokeStyle = flash ? '#ffffff' : '#d97706';
+        ctx.lineWidth = 1.6;
+        ctx.fillRect(pr.x - 13, pr.y - 12, 26, 24);
+        ctx.strokeRect(pr.x - 13, pr.y - 12, 26, 24);
+        ctx.strokeStyle = '#451a03';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(pr.x - 12, pr.y - 11);
+        ctx.lineTo(pr.x + 12, pr.y + 11);
+        ctx.moveTo(pr.x - 12, pr.y + 11);
+        ctx.lineTo(pr.x + 12, pr.y - 11);
+        ctx.stroke();
+
+        ctx.fillStyle = '#facc15';
+        ctx.font = 'bold 9px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('$', pr.x, pr.y + 3);
+      }
+
+      if (pr.hp < pr.maxHp) {
+        this.drawHpBar(ctx, pr.x, pr.y - 19, 28, Math.max(0, pr.hp / pr.maxHp), pr.kind === 'faulty_generator' ? '#38bdf8' : '#fbbf24');
       }
     }
     ctx.lineWidth = 1;
@@ -1476,6 +1567,12 @@ export class Renderer25D {
     const halfW = slabW * 0.5;
     const isHit = r.doorFlash > 0;
     const isRepair = r.repairActiveT > 0;
+    const braceWarn = (r.doorBraceWarnT ?? 0) > 0 && !r.doorBraceArmed;
+    const braceFlash = (r.doorBraceFlash ?? 0) > 0 || Boolean(r.doorBraceArmed);
+    const isUnclaimedOpen =
+      r.ownerId === null && r.doorOpenAmt > 0.35 && !(r.tempClosedT && r.tempClosedT > 0);
+    const slabH = isUnclaimedOpen ? Math.max(18, doorH * (1 - r.doorOpenAmt * 0.72)) : doorH;
+    const slabTopY = dy - halfH;
 
     // Tiered metallic bulkhead palette
     let bodyCol = '#475569';
@@ -1484,7 +1581,7 @@ export class Renderer25D {
     if (!r.ownerId) {
       bodyCol = '#334155';
       plateCol = '#475569';
-      trimCol = '#64748b';
+      trimCol = (r.tempClosedT ?? 0) > 0 ? '#38bdf8' : '#64748b';
     } else if (r.doorLv === 0) {
       bodyCol = '#5c3317';
       plateCol = '#78350f';
@@ -1511,7 +1608,16 @@ export class Renderer25D {
       trimCol = '#facc15';
     }
 
-    if (isHit) {
+    if (braceFlash) {
+      bodyCol = '#0c4a6e';
+      plateCol = '#0284c7';
+      trimCol = '#7dd3fc';
+    } else if (braceWarn) {
+      const warnFlash = Math.sin(t * 42) > 0;
+      bodyCol = warnFlash ? '#78350f' : '#881337';
+      plateCol = warnFlash ? '#f59e0b' : '#f43f5e';
+      trimCol = '#fef08a';
+    } else if (isHit) {
       bodyCol = '#ffffff';
       plateCol = '#f8fafc';
       trimCol = '#fef08a';
@@ -1521,10 +1627,19 @@ export class Renderer25D {
 
     // Contact shadow & heavy top/bottom steel jamb mounts
     ctx.fillStyle = 'rgba(2, 6, 23, 0.55)';
-    ctx.fillRect(rx - halfW + 2, ry - halfH + 2, slabW, doorH);
+    ctx.fillRect(rx - halfW + 2, ry - halfH + 2, slabW, slabH);
 
-    // Stage 3 (<25%): pulsing crimson danger bleed seeping around buckling frame
-    if (ratio < 0.25 && !isHit && !isRepair) {
+    // Perfect Brace slam telegraph / parry aura around the door
+    if (braceFlash) {
+      const a = 0.35 + 0.35 * Math.min(1, r.doorBraceFlash ?? 0.7);
+      ctx.fillStyle = `rgba(56, 189, 248, ${a.toFixed(3)})`;
+      ctx.fillRect(rx - halfW - 6, ry - halfH - 4, slabW + 12, doorH + 8);
+    } else if (braceWarn) {
+      const warnAlpha = 0.45 + 0.35 * Math.abs(Math.sin(t * 28));
+      ctx.fillStyle = `rgba(251, 191, 36, ${warnAlpha.toFixed(3)})`;
+      ctx.fillRect(rx - halfW - 6, ry - halfH - 4, slabW + 12, doorH + 8);
+    } else if (ratio < 0.25 && !isHit && !isRepair) {
+      // Stage 3 (<25%): pulsing crimson danger bleed seeping around buckling frame
       const critGlow = 0.22 + 0.18 * Math.sin(t * 14);
       ctx.fillStyle = `rgba(244, 63, 94, ${critGlow.toFixed(3)})`;
       ctx.fillRect(rx - halfW - 4, ry - halfH - 3, slabW + 8, doorH + 6);
@@ -1534,11 +1649,11 @@ export class Renderer25D {
     ctx.fillRect(rx - halfW - 2, ry - halfH - 2, slabW + 4, 8);
     ctx.fillRect(rx - halfW - 2, ry + halfH - 6, slabW + 4, 8);
 
-    // Thick reinforced door slab + inner beveled plate
+    // Thick reinforced door slab + inner beveled plate (retracted upward if unclaimed door is open)
     ctx.fillStyle = bodyCol;
-    ctx.fillRect(rx - halfW, ry - halfH, slabW, doorH);
+    ctx.fillRect(rx - halfW, slabTopY, slabW, slabH);
     ctx.fillStyle = plateCol;
-    ctx.fillRect(rx - halfW + 2, ry - halfH + 4, slabW - 4, doorH - 8);
+    ctx.fillRect(rx - halfW + 2, slabTopY + 4, slabW - 4, Math.max(8, slabH - 8));
 
     // Metallic cross-braces & corner rivets
     ctx.fillStyle = isHit ? '#e2e8f0' : '#1e293b';
@@ -1638,6 +1753,37 @@ export class Renderer25D {
 
     // Compact reinforced top cap HP bar + tier pip for scout-zoom clarity
     this.drawHpBar(ctx, rx, dy - halfH - 8, 30, ratio, hpCol);
+    if (braceWarn) {
+      ctx.fillStyle = '#090d16';
+      ctx.fillRect(rx - 28, dy - halfH - 24, 56, 12);
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(rx - 28, dy - halfH - 24, 56, 12);
+      ctx.fillStyle = '#fde047';
+      ctx.font = 'bold 8px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('SLAM! BRACE!', rx, dy - halfH - 15);
+    } else if (r.ownerId === null) {
+      const pSurv = this.engine.getPlayerSurvivor();
+      const nearPl = Boolean(pSurv && Math.hypot(pSurv.x - dx, pSurv.y - dy) <= 115);
+      if ((r.tempClosedT ?? 0) > 0) {
+        ctx.fillStyle = '#090d16';
+        ctx.fillRect(rx - 28, dy - halfH - 24, 56, 12);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.strokeRect(rx - 28, dy - halfH - 24, 56, 12);
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = 'bold 8px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`SHUT ${Math.ceil(r.tempClosedT ?? 0)}s`, rx, dy - halfH - 15);
+      } else if (nearPl && (r.unclaimedHideout || r.doorOpenAmt > 0.25)) {
+        ctx.fillStyle = 'rgba(9, 13, 22, 0.88)';
+        ctx.fillRect(rx - 27, dy - halfH - 24, 54, 12);
+        ctx.fillStyle = '#fde047';
+        ctx.font = 'bold 8px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('TAP: SHUT', rx, dy - halfH - 15);
+      }
+    }
     ctx.lineWidth = 1;
   }
 
@@ -1775,13 +1921,31 @@ export class Renderer25D {
 
     const r = m.radius * 1.22 * evoScale;
     const isPhantom = m.phantomStepT > 0;
+
+    // Subtle pulsing recovery ring while Monster gradually heals inside Hell Zone
+    if (m.hellHealingActive) {
+      const hPulse = 0.5 + 0.5 * Math.sin(t * 7.5);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.72)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, r + 7 + hPulse * 5, 0, TWO_PI);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     this.drawProceduralMonster(ctx, m, r, heading, evo, isPhantom, t);
 
     ctx.textAlign = 'center';
     ctx.fillStyle = '#fecaca';
     ctx.font = 'bold 10px monospace';
     ctx.fillText(`M L${m.lv + 1}`, m.x, m.y - r - 13);
-    if (isPhantom) {
+    if (m.woundedEscapeActive) {
+      const wPulse = 0.55 + 0.45 * Math.sin(t * 9.5);
+      ctx.fillStyle = `rgba(251, 113, 133, ${wPulse.toFixed(2)})`;
+      ctx.font = 'bold 9px monospace';
+      ctx.fillText(m.hellHealingActive ? 'HEALING' : 'WOUNDED', m.x, m.y - r - 24);
+    } else if (isPhantom) {
       ctx.fillStyle = '#22d3ee';
       ctx.font = 'bold 9px monospace';
       ctx.fillText('PHANTOM', m.x, m.y - r - 24);
@@ -1790,13 +1954,134 @@ export class Renderer25D {
       ctx.font = 'bold 9px monospace';
       ctx.fillText(`EVO ${evo}`, m.x, m.y - r - 24);
     }
-    this.drawHpBar(ctx, m.x, m.y - r - 8, 38, m.hp / Math.max(1, m.maxHp), '#ef4444');
+    this.drawHpBar(ctx, m.x, m.y - r - 8, 38, m.hp / Math.max(1, m.maxHp), m.woundedEscapeActive ? '#fb7185' : '#ef4444');
+
+    // Crisp Overhead Awareness Indicator: '?' (Yellow) in INVESTIGATE, '!' (Red) in CHASE
+    if (this.engine.phase === 'NIGHT' && !m.woundedEscapeActive) {
+      const awareness = m.awarenessState ?? 'PATROL';
+      if (awareness === 'INVESTIGATE' || awareness === 'CHASE') {
+        const isChase = awareness === 'CHASE';
+        const flashScale = 1 + Math.min(0.35, (m.alertFlashT ?? 0) * 0.55);
+        const bob = Math.sin(t * (isChase ? 13 : 6.5)) * 2.2;
+        const badgeY = m.y - r - 42 + bob;
+        ctx.save();
+        ctx.translate(m.x, badgeY);
+        ctx.scale(flashScale, flashScale);
+        // Subtle glow halo (no shadowBlur for crisp 60fps mobile)
+        ctx.fillStyle = isChase ? 'rgba(244, 63, 94, 0.28)' : 'rgba(250, 204, 21, 0.24)';
+        ctx.beginPath();
+        ctx.arc(0, 0, 14, 0, TWO_PI);
+        ctx.fill();
+        // Dark crisp medallion
+        ctx.fillStyle = '#09090b';
+        ctx.strokeStyle = isChase ? '#f43f5e' : '#facc15';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, 10, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
+        // Sharp glyph
+        ctx.fillStyle = isChase ? '#fda4af' : '#fef08a';
+        ctx.font = 'bold 14px monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(isChase ? '!' : '?', 0, 1);
+        ctx.restore();
+        ctx.textBaseline = 'alphabetic';
+      }
+    }
+
     if (this.engine.phase === 'PREP') {
       ctx.save();
       ctx.translate(m.x, m.y);
       drawMonsterFallbackPrepLabel(ctx, this.engine.phaseTimer);
       ctx.restore();
     }
+  }
+
+  /**
+   * Renders the Monster's glowing crimson blood trail decals during Wounded Escape (<30% HP).
+   * Zero per-frame allocations & zero shadowBlur for silky 60 FPS mobile performance.
+   */
+  private drawMonsterBloodTrail(ctx: CanvasRenderingContext2D, f: CameraFrustum): void {
+    const pool = this.engine.monsterBloodPool;
+    const t = this.engine.time;
+    for (let i = 0; i < pool.length; i++) {
+      const drop = pool[i];
+      if (!drop.active || !isCircleInFrustum(drop.x, drop.y, drop.r + 10, f)) continue;
+      const lifeRatio = Math.max(0, Math.min(1, drop.life / Math.max(0.1, drop.maxLife)));
+      const glowPulse = 0.72 + 0.28 * Math.sin(t * 5.2 + drop.seed);
+      // Soft crimson glow halo
+      ctx.fillStyle = `rgba(225, 29, 72, ${(lifeRatio * 0.28 * glowPulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(drop.x, drop.y, drop.r * 2.05, 0, TWO_PI);
+      ctx.fill();
+      // Rich dark blood pool
+      ctx.fillStyle = `rgba(159, 18, 57, ${(lifeRatio * 0.85).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(drop.x, drop.y, drop.r, 0, TWO_PI);
+      ctx.fill();
+      // Bright ruby center speck
+      ctx.fillStyle = `rgba(251, 113, 133, ${(lifeRatio * 0.85 * glowPulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(drop.x - drop.r * 0.22, drop.y - drop.r * 0.2, Math.max(1.2, drop.r * 0.36), 0, TWO_PI);
+      ctx.fill();
+    }
+  }
+
+  /**
+   * Renders the Monster's subtle, readable directional vision cone clipped cleanly against
+   * Mansion walls, intact closed doors, and Forest tree trunks using zero-allocation raycasts.
+   */
+  private drawMonsterVisionCone(ctx: CanvasRenderingContext2D, f: CameraFrustum): void {
+    const m = this.engine.monster;
+    if (!m || m.hp <= 0 || this.engine.phase !== 'NIGHT') return;
+    const range = m.visionRange ?? 230;
+    if (!isCircleInFrustum(m.x, m.y, range + 20, f)) return;
+
+    const halfAng = m.visionHalfAngle ?? 0.58;
+    const baseAng = m.visionAngle ?? this.resolveMonsterAngle(m);
+    const awareness = m.awarenessState ?? 'PATROL';
+    const rays = 12;
+    const rooms = this.engine.rooms;
+    const nav = this.engine.nav;
+
+    let fillCol = 'rgba(148, 163, 184, 0.10)';
+    let edgeCol = 'rgba(226, 232, 240, 0.22)';
+    if (awareness === 'CHASE') {
+      fillCol = 'rgba(244, 63, 94, 0.19)';
+      edgeCol = 'rgba(251, 113, 133, 0.52)';
+    } else if (awareness === 'INVESTIGATE') {
+      fillCol = 'rgba(250, 204, 21, 0.15)';
+      edgeCol = 'rgba(253, 224, 71, 0.42)';
+    } else if (m.woundedEscapeActive) {
+      fillCol = 'rgba(244, 63, 94, 0.08)';
+      edgeCol = 'rgba(251, 113, 133, 0.20)';
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(m.x, m.y);
+    for (let i = 0; i <= rays; i++) {
+      const a = baseAng - halfAng + (i / rays) * (halfAng * 2);
+      const d = nav.castVisionRay(m.x, m.y, a, range, rooms);
+      ctx.lineTo(m.x + Math.cos(a) * d, m.y + Math.sin(a) * d);
+    }
+    ctx.closePath();
+    ctx.fillStyle = fillCol;
+    ctx.fill();
+    ctx.strokeStyle = edgeCol;
+    ctx.lineWidth = awareness === 'CHASE' ? 1.5 : 1.0;
+    ctx.stroke();
+
+    // Subtle mid-range depth arc for spatial clarity
+    ctx.strokeStyle = edgeCol;
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(m.x, m.y, range * 0.52, baseAng - halfAng * 0.92, baseAng + halfAng * 0.92);
+    ctx.stroke();
+    ctx.restore();
   }
 
   private resolveSurvivorAngle(s: Survivor, idx: number): number {
@@ -2088,11 +2373,18 @@ export class Renderer25D {
     const hasSiegeArmor = (m.siegeArmorT ?? 0) > 0;
     // Coil backward slightly during heavy windup, then slam forward on cleave lunge
     const coilBack = isWindup ? -6.2 * windupP : 0;
+    // Visible asymmetric limp bob when in Wounded Escape (<30% HP)
+    const isWoundedLimp = Boolean(m.woundedEscapeActive);
+    const limpBobY = isWoundedLimp ? Math.sin(m.walkPhase * 1.4) * 2.6 : 0;
+    const limpTilt = isWoundedLimp ? 0.14 + Math.sin(m.walkPhase * 1.4) * 0.08 : 0;
     const mx = m.x + m.lungeX * 0.45 + Math.cos(heading) * coilBack;
-    const my = m.y + m.lungeY * 0.45 + Math.sin(heading) * coilBack;
+    const my = m.y + m.lungeY * 0.45 + Math.sin(heading) * coilBack + limpBobY;
 
     ctx.save();
     ctx.translate(mx, my);
+    if (isWoundedLimp) {
+      ctx.rotate(limpTilt * m.facing);
+    }
 
     // 0. Readable Ground Claw Cleave Danger Cone when winding up against a Survivor!
     if (isWindup && m.atkTargetType === 'survivor') {
@@ -2966,10 +3258,32 @@ export class Renderer25D {
       mCtx.fillRect(mx(z.x) - sz * 0.5, my(z.y) - sz * 0.5, sz, sz);
     }
     const pRoomId = this.engine.getPlayerSurvivor()?.roomId ?? null;
+    const sosBlink = Math.sin(this.engine.time * 16) > 0;
     mCtx.lineWidth = 1;
     for (const r of this.engine.rooms) {
-      mCtx.strokeStyle = r.powerCutT > 0 ? '#22d3ee' : r.doorBroken ? '#ef4444' : r.id === pRoomId ? '#facc15' : '#475569';
+      const sosHot = (r.sosActiveT ?? 0) > 0 && !r.doorBroken && !r.isRuined;
+      mCtx.strokeStyle = sosHot
+        ? sosBlink
+          ? '#f43f5e'
+          : '#fde047'
+        : r.isRuined
+          ? '#78716c'
+          : r.powerCutT > 0
+            ? '#22d3ee'
+            : r.doorBroken
+              ? '#ef4444'
+              : r.id === pRoomId
+                ? '#facc15'
+                : '#475569';
       mCtx.strokeRect(mx(r.x), my(r.y), r.w * sx, r.h * sy);
+      if (sosHot) {
+        mCtx.fillStyle = sosBlink ? 'rgba(244, 63, 94, 0.34)' : 'rgba(250, 204, 21, 0.26)';
+        mCtx.fillRect(mx(r.x), my(r.y), r.w * sx, r.h * sy);
+        mCtx.fillStyle = sosBlink ? '#fde047' : '#fb7185';
+        mCtx.font = 'bold 7px monospace';
+        mCtx.textAlign = 'center';
+        mCtx.fillText('SOS', mx(r.x + r.w * 0.5), my(r.y + r.h * 0.5) + 2);
+      }
     }
     if (this.engine.supplyDrop?.active) {
       mCtx.fillStyle = '#facc15';

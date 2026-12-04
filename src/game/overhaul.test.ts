@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Config } from './config';
+import { BotController } from './bots';
 import {
   AI_MONSTER_BLOODLINES,
   DODGE_INPUT_BUFFER_SEC,
@@ -8,6 +9,8 @@ import {
   GameEngine,
   SHRINE_BOUNTY_CASH,
   SURVIVOR_BASE_SPEED,
+  getOrthogonalSlotIndices,
+  getSlotOverclockBonus,
   selectAiMonsterBloodline,
 } from './engine';
 import { GridNav } from './nav';
@@ -24,7 +27,7 @@ import {
   isPointInForest,
   isPointInMansion,
 } from './worldGeometry';
-import type { AudioPort } from './types';
+import type { AudioPort, SoundEffect } from './types';
 
 const silentAudio: AudioPort = {
   unlock: () => {},
@@ -653,6 +656,454 @@ test('Auto vs Manual Fire Mode: default auto-fire, manual tap + press-and-hold f
     'Releasing hold must immediately stop manual firing',
   );
 });
+
+test('8 Room Slots (6 Base Unlocked + 2 Emerald-Unlockable), Non-Overlapping Layout, Unlock Feedback & AI Bot Fairness', () => {
+  const playedSounds: SoundEffect[] = [];
+  const nav = new GridNav();
+  const engine = new GameEngine(
+    {
+      ...silentAudio,
+      play: (type) => {
+        playedSounds.push(type);
+      },
+    },
+    nav,
+  );
+  const feedMessages: Array<{ text: string; tone: string }> = [];
+  engine.onEventFeed = (text, tone) => {
+    feedMessages.push({ text, tone });
+  };
+  engine.startMatch('survivor', GameEngine.buildRoster('survivor'));
+
+  // 1. Every room (0..5) has 8 clean non-overlapping slots: 6 base unlocked + 2 locked with Emerald cost
+  for (let roomId = 0; roomId < 6; roomId++) {
+    const rm = engine.rooms[roomId];
+    assert.equal(rm.slots.length, 8, `Room ${roomId} must have exactly 8 build slots`);
+    const unlockedCount = rm.slots.filter((sl) => !sl.locked).length;
+    const lockedSlots = rm.slots.filter((sl) => sl.locked);
+    assert.equal(unlockedCount, 6, `Room ${roomId} must start with 6 unlocked slots`);
+    assert.equal(lockedSlots.length, 2, `Room ${roomId} must start with 2 locked slots`);
+    for (const lsl of lockedSlots) {
+      assert.equal(
+        lsl.unlockCost ?? Config.SLOT_UNLOCK_EMERALD_COST,
+        Config.SLOT_UNLOCK_EMERALD_COST,
+        'Locked slots must carry Emerald unlock cost',
+      );
+    }
+
+    // Verify all 8 slots stay cleanly inside room floor bounds and never overlap Bed, Black Market, Door, or one another
+    for (let i = 0; i < rm.slots.length; i++) {
+      const sl = rm.slots[i];
+      assert.ok(
+        sl.x - 18 >= rm.x + 2 &&
+          sl.x + 18 <= rm.x + rm.w - 2 &&
+          sl.y - 18 >= rm.y + 2 &&
+          sl.y + 18 <= rm.y + rm.h - 2,
+        `Room ${roomId} slot ${i} (${sl.x},${sl.y}) must sit cleanly inside room floor`,
+      );
+      assert.ok(
+        Math.abs(sl.x - rm.bed.x) >= 34 || Math.abs(sl.y - rm.bed.y) >= 32,
+        `Room ${roomId} slot ${i} must not overlap Bed`,
+      );
+      assert.ok(
+        Math.abs(sl.x - rm.blackMarketPos.x) >= 32 || Math.abs(sl.y - rm.blackMarketPos.y) >= 32,
+        `Room ${roomId} slot ${i} must not overlap Black Market desk`,
+      );
+      assert.equal(
+        engine.isPointInDoorInteractBox(rm, sl.x, sl.y),
+        false,
+        `Room ${roomId} slot ${i} must stay clear of Door hitbox`,
+      );
+      for (let j = i + 1; j < rm.slots.length; j++) {
+        const sl2 = rm.slots[j];
+        assert.ok(
+          Math.abs(sl.x - sl2.x) >= 40 || Math.abs(sl.y - sl2.y) >= 48,
+          `Room ${roomId} slots ${i} and ${j} must not overlap`,
+        );
+      }
+    }
+  }
+
+  // 2×4 orthogonal synergy neighbors check (0..7)
+  assert.deepEqual(getOrthogonalSlotIndices(5).sort(), [3, 4, 7]);
+  assert.deepEqual(getOrthogonalSlotIndices(6).sort(), [4, 7]);
+  assert.deepEqual(getOrthogonalSlotIndices(7).sort(), [5, 6]);
+
+  // 2. Claim Room 0 as human player and test tapping locked slot 6 with 0 Emeralds
+  const player = engine.getPlayerSurvivor()!;
+  const rm0 = engine.rooms[0];
+  rm0.ownerId = player.id;
+  player.roomId = 0;
+  player.cash = 500;
+  player.emeralds = 0;
+
+  const lockedTap = engine.handleSurvivorTap(rm0.slots[6].x, rm0.slots[6].y);
+  assert.deepEqual(lockedTap.drawerTarget, { type: 'slot', idx: 6 });
+
+  const lockedDrawerNoEmeralds = engine.getDrawerViewModel({ type: 'slot', idx: 6 });
+  assert.ok(lockedDrawerNoEmeralds);
+  assert.equal(lockedDrawerNoEmeralds.items[0].id, 'unlock-slot');
+  assert.equal(lockedDrawerNoEmeralds.items[0].enabled, false);
+  assert.equal(lockedDrawerNoEmeralds.items[0].allowInsufficientTap, true);
+  assert.equal(lockedDrawerNoEmeralds.items[0].costLabel, `${Config.SLOT_UNLOCK_EMERALD_COST} 💎`);
+
+  // Attempt direct build on locked slot -> blocked
+  engine.dispatch(player.id, {
+    type: 'buyOrUpgrade',
+    target: 'buildSlot',
+    slotIdx: 6,
+    kind: 'printer',
+  });
+  assert.equal(rm0.slots[6].building, null, 'Must never allow building directly on locked slot');
+
+  // Attempt unlock with 0 Emeralds -> stays locked and emits brief non-intrusive feedback
+  engine.floats = [];
+  engine.dispatch(player.id, { type: 'unlockSlot', slotIdx: 6 });
+  assert.equal(rm0.slots[6].locked, true, 'Insufficient Emeralds must keep slot locked');
+  assert.ok(
+    engine.floats.some((fl) => fl.txt.toLowerCase().includes('need emerald')),
+    'Must show brief "Need Emeralds" float without breaking flow',
+  );
+  assert.ok(
+    feedMessages.some((m) => m.text.toLowerCase().includes('need')),
+    'Must emit brief event feed reminder when lacking Emeralds',
+  );
+
+  // 3. Grant Emeralds -> Unlock slot 6 permanently, triggers emerald flash + WebAudio chime + allows building & Overclock
+  player.emeralds = 2;
+  playedSounds.length = 0;
+  engine.dispatch(player.id, { type: 'unlockSlot', slotIdx: 6 });
+  assert.equal(player.emeralds, 2 - Config.SLOT_UNLOCK_EMERALD_COST);
+  assert.equal(rm0.slots[6].locked, false, 'Unlocked slot must stay permanently unlocked');
+  assert.ok((rm0.slots[6].unlockFlash ?? 0) > 0, 'Unlocking slot must trigger brief emerald flash');
+  assert.ok(playedSounds.includes('slotUnlock'), 'Unlocking slot must play slotUnlock WebAudio chime');
+
+  // Drawer for newly unlocked slot immediately transitions to 5-structure builder
+  const unlockedDrawer = engine.getDrawerViewModel({ type: 'slot', idx: 6 });
+  assert.equal(unlockedDrawer?.layout, 'build5');
+
+  // Locked slot 7 gets 0 Overclock boost preview while locked, then receives Overclock boost once unlocked
+  engine.dispatch(player.id, {
+    type: 'buyOrUpgrade',
+    target: 'buildSlot',
+    slotIdx: 5,
+    kind: 'overclock',
+  });
+  assert.equal(getSlotOverclockBonus(rm0, 7, true), 0, 'Locked slot must not show Overclock boost');
+  engine.dispatch(player.id, { type: 'unlockSlot', slotIdx: 7 });
+  assert.ok(
+    getSlotOverclockBonus(rm0, 7, true) > 0,
+    'Newly unlocked slot must participate in Overclock orthogonal synergy',
+  );
+
+  // Build structure inside unlocked slot 6 cleanly
+  engine.dispatch(player.id, {
+    type: 'buyOrUpgrade',
+    target: 'buildSlot',
+    slotIdx: 6,
+    kind: 'turret',
+  });
+  const unlockedBuiltSlot = engine.rooms[0].slots[6];
+  assert.equal(unlockedBuiltSlot.building?.kind, 'turret');
+
+  // 4. Fair AI Bot Rule: bots may ONLY build on the 6 base unlocked slots, even when full and holding Emeralds
+  const bot = engine.survivors.find((sv) => !sv.isPlayer)!;
+  const botRoom = engine.rooms[1];
+  botRoom.ownerId = bot.id;
+  bot.roomId = 1;
+  bot.isSleeping = true;
+  bot.x = botRoom.bed.x;
+  bot.y = botRoom.bed.y;
+  bot.cash = 5000;
+  bot.emeralds = 10;
+  botRoom.bedLv = Config.BEDS.length - 1;
+  botRoom.doorLv = Config.DOORS.length - 1;
+  bot.gunLv = Config.GUNS.length - 1;
+  for (let i = 0; i < 6; i++) {
+    botRoom.slots[i].building = {
+      kind: 'turret',
+      lv: Config.TURRETS.length - 1,
+      cd: 0,
+      stun: 0,
+      angle: 0,
+      printT: 0,
+      recoil: 0,
+      buildAnim: 0,
+      pulseAnim: 0,
+      muzzleT: 0,
+      beamT: 0,
+      beamTx: 0,
+      beamTy: 0,
+    };
+  }
+  const botCtrl = new BotController(nav);
+  for (let step = 0; step < 30; step++) {
+    botCtrl.update(0.15, engine, (actorId, cmd) => engine.dispatch(actorId, cmd));
+  }
+  assert.equal(botRoom.slots[6].locked, true, 'AI bot must NEVER unlock Emerald slot 6');
+  assert.equal(botRoom.slots[7].locked, true, 'AI bot must NEVER unlock Emerald slot 7');
+  assert.equal(botRoom.slots[6].building, null, 'AI bot must NEVER build on locked slot 6');
+  assert.equal(botRoom.slots[7].building, null, 'AI bot must NEVER build on locked slot 7');
+});
+
+test('Zero Monster Teleporting: telegraphed leaps/surges, velocity ceiling, and smooth wall/tree corner-sliding', () => {
+  const nav = new GridNav();
+  const engine = new GameEngine(silentAudio, nav);
+  engine.startMatch('survivor', GameEngine.buildRoster('survivor'));
+  engine.phase = 'NIGHT';
+  engine.phaseTimer = 45;
+
+  const m = engine.monster!;
+  const player = engine.getPlayerSurvivor()!;
+  const dt = 1 / 60;
+  // Max sane continuous displacement per 60fps frame even during active dash/leap (~380px/s -> ~6.3px/frame; generous ceiling 14px)
+  const MAX_ALLOWED_STEP_PER_FRAME = 14;
+
+  // 1. Doppelganger Emerald Bait Ambush must NEVER instant-warp onto victim across the map
+  engine.monsterRaceEngine.resetForMatch('doppelganger', 5);
+  m.x = 360;
+  m.y = 640;
+  player.x = 360;
+  player.y = 240; // 400px away
+  engine.monsterRaceEngine.emeraldTeleportWindowTimer = 3.0;
+  engine.monsterRaceEngine.emeraldTeleportTargetId = player.id;
+  engine.monsterRaceEngine.emeraldTeleportTargetX = player.x;
+  engine.monsterRaceEngine.emeraldTeleportTargetY = player.y;
+
+  const preAmbushX = m.x;
+  const preAmbushY = m.y;
+  const ambushRes = engine.triggerEmeraldBaitTeleport();
+  assert.equal(ambushRes.ok, true);
+  assert.equal(
+    Math.hypot(m.x - preAmbushX, m.y - preAmbushY),
+    0,
+    'Emerald Ambush must telegraph first and NEVER snap monster coordinates on trigger',
+  );
+  assert.ok(
+    engine.monsterRaceEngine.emeraldSurgeWindup > 0,
+    'Emerald Ambush must have a readable windup telegraph before surging',
+  );
+
+  let maxAmbushFrameStep = 0;
+  for (let i = 0; i < 45; i++) {
+    const px = m.x;
+    const py = m.y;
+    engine.update(dt);
+    const step = Math.hypot(m.x - px, m.y - py);
+    if (step > maxAmbushFrameStep) maxAmbushFrameStep = step;
+  }
+  assert.ok(
+    maxAmbushFrameStep <= MAX_ALLOWED_STEP_PER_FRAME,
+    `Emerald Ambush max per-frame step (${maxAmbushFrameStep.toFixed(2)}px) must never teleport`,
+  );
+  assert.ok(
+    m.y < preAmbushY - 40,
+    'Emerald Ambush must smoothly traverse physically toward the stunned target over time',
+  );
+
+  // 2. Blood Lycan Hunter Leap & Shadow Dash must have zero single-frame jumps and readable windup
+  engine.monsterRaceEngine.resetForMatch('blood_lycan', 5);
+  engine.monsterSkillEngine.resetForMatch(5);
+  m.x = 360;
+  m.y = 640;
+  m.vx = 0;
+  m.vy = -1;
+  const preLeapY = m.y;
+  const leapRes = engine.activateMonsterRaceAbility(0);
+  assert.equal(leapRes.ok, true);
+  assert.equal(
+    Math.hypot(m.x - 360, m.y - preLeapY),
+    0,
+    'Hunter Leap must NEVER jump 100px+ in a single frame on cast',
+  );
+  assert.ok(engine.monsterRaceEngine.hunterLeapWindup > 0, 'Hunter Leap must telegraph its coil windup');
+
+  const preShadowY = m.y;
+  const dashRes = engine.activateMonsterSkill('shadow_dash');
+  assert.equal(dashRes.ok, true);
+  assert.equal(
+    Math.hypot(m.x - 360, m.y - preShadowY),
+    0,
+    'Shadow Dash must NEVER jump 87px in a single frame on cast',
+  );
+  assert.ok(engine.monsterSkillEngine.shadowDashWindup > 0, 'Shadow Dash must telegraph its launch');
+
+  // 3. Stack EVERY possible speed buff simultaneously during live chase -> velocity ceiling prevents teleporting
+  m.skills.frenzy.act = 5;
+  m.skills.dash.act = 3;
+  m.phantomStepT = 3;
+  m.hunterChaseActive = true;
+  m.perfectBuffT = 3;
+  engine.monsterRaceEngine.eclipseHowlTimer = 5;
+  engine.dispatch(m.id, { type: 'moveVec', dx: 0, dy: -1 });
+
+  let maxStackedFrameStep = 0;
+  let totalTravel = 0;
+  for (let i = 0; i < 45; i++) {
+    const px = m.x;
+    const py = m.y;
+    engine.update(dt);
+    const step = Math.hypot(m.x - px, m.y - py);
+    totalTravel += step;
+    if (step > maxStackedFrameStep) maxStackedFrameStep = step;
+  }
+  assert.ok(
+    maxStackedFrameStep <= MAX_ALLOWED_STEP_PER_FRAME,
+    `Stacked buff chase max per-frame step (${maxStackedFrameStep.toFixed(2)}px) must remain smooth & bounded`,
+  );
+  assert.ok(totalTravel > 80, 'Monster must still visibly move rapidly during active surge/chase');
+
+  // 4. Smooth corner-sliding around a forest tree without snapping or stalling
+  const sampleTree = engine.woodsTrees[0];
+  assert.ok(sampleTree, 'Expected forest trees to exist');
+  m.x = sampleTree.x;
+  m.y = sampleTree.y + sampleTree.r + m.radius + 6;
+  const startTreeY = m.y;
+  let maxTreeStep = 0;
+  for (let i = 0; i < 45; i++) {
+    const px = m.x;
+    const py = m.y;
+    // Drive straight into the tree trunk -> corner-sliding in moveWithCollision must slide around cleanly
+    nav.moveWithCollision(m, 0, -4, engine.rooms, true);
+    const step = Math.hypot(m.x - px, m.y - py);
+    if (step > maxTreeStep) maxTreeStep = step;
+  }
+  assert.ok(
+    Math.abs(m.x - sampleTree.x) > 8 || m.y < startTreeY - 25,
+    'Monster must smoothly slide tangentially around a tree trunk instead of stalling dead',
+  );
+  assert.ok(maxTreeStep <= 10, 'Corner-sliding must never snap position abruptly');
+});
+
+test('Smarter Survivor Bot AI: timely pre-nightfall gate retreat, zero night suicide runs, outdoor dodge evasion, and 6-slot room scaling', () => {
+  const nav = new GridNav();
+  const engine = new GameEngine(silentAudio, nav);
+  const bots = new BotController(nav, () => 0.25);
+  engine.startMatch('survivor', GameEngine.buildRoster('survivor'));
+
+  // Assign rooms 0..3 cleanly and place the 3 AI bots out in North, West, and East forest wings during late DAY
+  const player = engine.getPlayerSurvivor()!;
+  player.roomId = 0;
+  engine.rooms[0].ownerId = player.id;
+  player.x = engine.rooms[0].bed.x;
+  player.y = engine.rooms[0].bed.y;
+
+  const aiBots = engine.survivors.filter((s) => !s.isPlayer);
+  assert.equal(aiBots.length, 3);
+  const forestSpawns = [
+    { x: 360, y: -180 }, // North wing
+    { x: -165, y: 420 }, // West wing
+    { x: Config.WORLD_W + 165, y: 420 }, // East wing
+  ];
+  for (let i = 0; i < aiBots.length; i++) {
+    const b = aiBots[i];
+    const rm = engine.rooms[i + 1];
+    rm.ownerId = b.id;
+    b.roomId = rm.id;
+    b.x = forestSpawns[i].x;
+    b.y = forestSpawns[i].y;
+    b.cash = 120;
+    b.gunLv = 1;
+  }
+
+  // Late DAY (7.5s left before Nightfall) -> bots must trigger RETREAT_HOME and route through Forest Gates into their own rooms!
+  engine.phase = 'DAY';
+  engine.phaseTimer = 7.5;
+  const m = engine.monster!;
+  m.x = Config.CENTER_X;
+  m.y = Config.CENTER_Y;
+
+  for (let tick = 0; tick < 280; tick++) {
+    bots.update(0.05, engine, (actorId, cmd) => engine.dispatch(actorId, cmd));
+    engine.update(0.05);
+  }
+
+  for (let i = 0; i < aiBots.length; i++) {
+    const b = aiBots[i];
+    const rm = engine.rooms[b.roomId!];
+    assert.equal(b.alive, true, `Bot ${b.name} must survive retreat`);
+    assert.equal(
+      isPointInForest(b.x, b.y),
+      false,
+      `Bot ${b.name} must exit the forest before/by Nightfall instead of lingering outdoors`,
+    );
+    const insideOwnRoom =
+      b.x >= rm.x + 4 && b.x <= rm.x + rm.w - 4 && b.y >= rm.y + 4 && b.y <= rm.y + rm.h - 4;
+    assert.equal(
+      insideOwnRoom,
+      true,
+      `Bot ${b.name} must smoothly navigate through gate & hallway inside its own Room #${rm.id + 1}`,
+    );
+  }
+
+  // 2. Zero Night Suicide Runs: continue running during NIGHT -> sheltered bots stay inside rooms & scale up across 6 base slots
+  engine.phase = 'NIGHT';
+  engine.phaseTimer = 40;
+  for (let i = 0; i < aiBots.length; i++) {
+    aiBots[i].cash = 900;
+    aiBots[i].emeralds = 4;
+  }
+  for (let tick = 0; tick < 120; tick++) {
+    bots.update(0.05, engine, (actorId, cmd) => engine.dispatch(actorId, cmd));
+    engine.update(0.05);
+  }
+
+  for (let i = 0; i < aiBots.length; i++) {
+    const b = aiBots[i];
+    const rm = engine.rooms[b.roomId!];
+    assert.equal(
+      isPointInForest(b.x, b.y),
+      false,
+      `Sheltered Bot ${b.name} must NEVER run back out into the forest during NIGHT`,
+    );
+    assert.ok(rm.bedLv >= 2, `Bot ${b.name} must upgrade Bed (got lv ${rm.bedLv})`);
+    assert.ok(rm.doorLv >= 2, `Bot ${b.name} must upgrade Door (got lv ${rm.doorLv})`);
+    const builtBaseSlots = rm.slots.slice(0, 6).filter((sl) => sl.building !== null).length;
+    assert.ok(
+      builtBaseSlots >= 3,
+      `Bot ${b.name} must build turrets/printers/defenses across its 6 base slots (got ${builtBaseSlots})`,
+    );
+    assert.equal(rm.slots[6].locked, true, 'Bot must NEVER unlock Emerald slot 6');
+    assert.equal(rm.slots[7].locked, true, 'Bot must NEVER unlock Emerald slot 7');
+    assert.equal(rm.slots[6].building, null, 'Bot must NEVER build on locked slot 6');
+    assert.equal(rm.slots[7].building, null, 'Bot must NEVER build on locked slot 7');
+  }
+
+  // 3. Smart Outdoor Evasion & Defensive Dodge when ambushed in the forest
+  const ambushedBot = aiBots[0];
+  ambushedBot.x = 360;
+  ambushedBot.y = -210;
+  ambushedBot.dodgeCd = 0;
+  ambushedBot.dodgeT = 0;
+  m.x = 360;
+  m.y = -295; // Monster lunging from deeper north (85px away)
+  m.atkPhase = 'windup';
+  m.atkPhaseT = 0.25;
+
+  let dispatchedDodge = false;
+  let steeredSouthTowardGate = false;
+  for (let tick = 0; tick < 12; tick++) {
+    bots.update(0.04, engine, (actorId, cmd) => {
+      if (actorId === ambushedBot.id && cmd.type === 'dodge') dispatchedDodge = true;
+      if (actorId === ambushedBot.id && cmd.type === 'moveVec' && cmd.dy > 0.35) {
+        steeredSouthTowardGate = true;
+      }
+      engine.dispatch(actorId, cmd);
+    });
+  }
+  assert.equal(
+    dispatchedDodge,
+    true,
+    'Outdoor bot ambushed by closing Monster must use defensive dodge',
+  );
+  assert.equal(
+    steeredSouthTowardGate,
+    true,
+    'Outdoor bot ambushed north of gate must kite/sprint south toward Forest Gate instead of face-tanking',
+  );
+});
+
+
 
 
 

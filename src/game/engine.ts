@@ -11,7 +11,11 @@ import {
   updateCursedEmeralds,
   type BaitNavCache,
 } from './blackMarket';
-import { Config } from './config';
+import {
+  Config,
+  computeAccountLevelMonsterScaling,
+  type AccountMonsterScaling,
+} from './config';
 import {
   drawTwoUniqueContracts,
   getContractById,
@@ -71,6 +75,7 @@ import type {
   MatchStats,
   MimicCrate,
   Monster,
+  MonsterBloodDrop,
   MonsterEvoId,
   MonsterEvoOfferState,
   NightEventId,
@@ -89,6 +94,7 @@ import type {
   SupplyDropRewardType,
   SupplyDropState,
   Survivor,
+  UnclaimedRoomProp,
   WoodlandZombie,
   WoodsEmerald,
   WoodsTree,
@@ -123,13 +129,10 @@ export const DOOR_HITBOX_SAFETY_MARGIN = 15;
 
 // Combat & Bot Realism Tuning (15-20% calmer global pacing)
 export const SURVIVOR_BASE_SPEED = 142;
-const MONSTER_BASE_HP_MULT = 1.75;
-const MONSTER_HP_LEVEL_BONUS = 0.09;
-const MONSTER_TURRET_GUN_DMG_MULT = 0.72;
-const MONSTER_SIEGE_ARMOR_DR = 0.22; // 22% DR while actively besieging a door
+const MONSTER_HP_LEVEL_BONUS = 0.06; // Modest in-match evolution HP bump on top of Account-Level scaling
 const MONSTER_FROST_ATK_SLOW_CAP = 0.25; // Never paralyze Monster melee rhythm
-const MONSTER_CORRIDOR_REGEN_DELAY = 4.5; // Out-of-combat seconds before corridor recovery
-const MONSTER_CORRIDOR_REGEN_PCT = 0.018; // ~1.8% Max HP/s stalker breath recovery
+const MONSTER_BLOOD_POOL_SIZE = 64;
+const MONSTER_WOUNDED_SPEED_MULT = 0.84;
 const MONSTER_WINDUP_DUR = 0.17;
 const MONSTER_SURVIVOR_WINDUP_DUR = 0.4; // Readable windup vs Survivors for Timed Dodge
 const MONSTER_CLEAVE_DUR = 0.14;
@@ -160,21 +163,22 @@ const BOT_AIM_JITTER_THREAT = 0.28;
 const BOT_AIM_JITTER_CRATE = 0.14;
 
 /**
- * Pure spatial adjacency helper for each room's 2-column × 3-row floor slot grid:
+ * Pure spatial adjacency helper for each room's 2-column × 4-row floor slot grid:
  *   0 | 1
  *   2 | 3
  *   4 | 5
+ *   6 | 7
  * Returns orthogonally adjacent (up/down/left/right) slot indices.
  */
 export function getOrthogonalSlotIndices(slotIdx: number): number[] {
-  if (slotIdx < 0 || slotIdx >= 6) return [];
+  if (slotIdx < 0 || slotIdx >= 8) return [];
   const col = slotIdx % 2;
   const row = Math.floor(slotIdx / 2);
   const neighbors: number[] = [];
   if (col > 0) neighbors.push(slotIdx - 1);
   if (col < 1) neighbors.push(slotIdx + 1);
   if (row > 0) neighbors.push(slotIdx - 2);
-  if (row < 2) neighbors.push(slotIdx + 2);
+  if (row < 3) neighbors.push(slotIdx + 2);
   return neighbors;
 }
 
@@ -184,7 +188,7 @@ export function getOrthogonalSlotIndices(slotIdx: number): number[] {
  */
 export function getSlotOverclockBonus(room: Room, slotIdx: number, includeEmpty = false): number {
   const sl = room.slots[slotIdx];
-  if (!sl) return 0;
+  if (!sl || sl.locked) return 0;
   if (!includeEmpty && (!sl.building || sl.building.kind === 'overclock')) return 0;
   let bonus = 0;
   for (const nIdx of getOrthogonalSlotIndices(slotIdx)) {
@@ -443,6 +447,9 @@ export class GameEngine implements WorldView {
   monsterEmeralds = 0;
   woodsEmeralds: WoodsEmerald[] = [];
   zombies: WoodlandZombie[] = [];
+  unclaimedProps: UnclaimedRoomProp[] = [];
+  forceHudSync = false;
+  private prevDoorBraceWindow = false;
   readonly raidZombies = new Map<number, RaidZombieMeta>();
   private crateTargetedProjectiles = new WeakSet<Projectile>();
   private pvpTargetedProjectiles = new WeakSet<Projectile>();
@@ -483,6 +490,13 @@ export class GameEngine implements WorldView {
   private baitNavCache: BaitNavCache = { path: [], repathT: 0, roomId: null };
   readonly particlePool: Particle[];
   private particleCursor = 0;
+  readonly monsterBloodPool: MonsterBloodDrop[];
+  private monsterBloodCursor = 0;
+  private monsterBloodTrailT = 0;
+  private monsterWoundedAudioT = 0;
+  private monsterWoundedBannerSent = false;
+  matchAccountLevel = 1;
+  monsterScaling: AccountMonsterScaling = computeAccountLevelMonsterScaling(1);
   floats: FloatingText[] = [];
   shockwaves: Shockwave[] = [];
   slashArcs: SlashArc[] = [];
@@ -579,7 +593,14 @@ export class GameEngine implements WorldView {
     this.monsterSkillHooks = {
       moveMonsterWithCollision: (dx, dy) => {
         if (this.monster) {
-          this.nav.moveWithCollision(this.monster, dx, dy, this.rooms, true);
+          // Hard anti-teleport invariant: no single collision callback may displace > 18px in one call
+          const d = Math.hypot(dx, dy);
+          if (d > 18) {
+            const scale = 18 / d;
+            this.nav.moveWithCollision(this.monster, dx * scale, dy * scale, this.rooms, true);
+          } else {
+            this.nav.moveWithCollision(this.monster, dx, dy, this.rooms, true);
+          }
         }
       },
       moveActorWithCollision: (actor, dx, dy) => {
@@ -657,6 +678,15 @@ export class GameEngine implements WorldView {
       max: 1,
       col: '#ffffff',
       sz: 3,
+    }));
+    this.monsterBloodPool = Array.from({ length: MONSTER_BLOOD_POOL_SIZE }, (_, idx) => ({
+      active: false,
+      x: 0,
+      y: 0,
+      r: 5,
+      life: 0,
+      maxLife: 12,
+      seed: idx * 1.37,
     }));
     this.resetWorld();
   }
@@ -806,6 +836,9 @@ export class GameEngine implements WorldView {
     this.alliedDemonProjectiles = new WeakMap<Projectile, number>();
     this.woodsEmeralds = [];
     this.zombies = [];
+    this.unclaimedProps = [];
+    this.forceHudSync = false;
+    this.prevDoorBraceWindow = false;
     this.raidZombies.clear();
     this.supplyDrop = null;
     this.ruinLoot = [];
@@ -839,6 +872,13 @@ export class GameEngine implements WorldView {
       this.particlePool[i].active = false;
     }
     this.particleCursor = 0;
+    for (let i = 0; i < this.monsterBloodPool.length; i++) {
+      this.monsterBloodPool[i].active = false;
+    }
+    this.monsterBloodCursor = 0;
+    this.monsterBloodTrailT = 0;
+    this.monsterWoundedAudioT = 0;
+    this.monsterWoundedBannerSent = false;
     this.floats = [];
     this.shockwaves = [];
     this.slashArcs = [];
@@ -1443,12 +1483,14 @@ export class GameEngine implements WorldView {
         attackTile: { c: 7, r: 4.5 },
         bedTile: { c: 2, r: 2.0 },
         slotTiles: [
-          [2, 3.8],
-          [4, 3.8],
-          [2, 5.5],
-          [4, 5.5],
-          [2, 7.2],
-          [4, 7.2],
+          [2, 3.55],
+          [4, 3.55],
+          [2, 4.95],
+          [4, 4.95],
+          [2, 6.35],
+          [4, 6.35],
+          [2, 7.75],
+          [4, 7.75],
         ],
       },
       {
@@ -1464,12 +1506,14 @@ export class GameEngine implements WorldView {
         attackTile: { c: 10, r: 4.5 },
         bedTile: { c: 15, r: 2.0 },
         slotTiles: [
-          [13, 3.8],
-          [15, 3.8],
-          [13, 5.5],
-          [15, 5.5],
-          [13, 7.2],
-          [15, 7.2],
+          [13, 3.55],
+          [15, 3.55],
+          [13, 4.95],
+          [15, 4.95],
+          [13, 6.35],
+          [15, 6.35],
+          [13, 7.75],
+          [15, 7.75],
         ],
       },
       {
@@ -1485,12 +1529,14 @@ export class GameEngine implements WorldView {
         attackTile: { c: 7, r: 13.5 },
         bedTile: { c: 2, r: 11.0 },
         slotTiles: [
-          [2, 12.8],
-          [4, 12.8],
-          [2, 14.5],
-          [4, 14.5],
-          [2, 16.2],
-          [4, 16.2],
+          [2, 12.55],
+          [4, 12.55],
+          [2, 13.95],
+          [4, 13.95],
+          [2, 15.35],
+          [4, 15.35],
+          [2, 16.75],
+          [4, 16.75],
         ],
       },
       {
@@ -1506,12 +1552,14 @@ export class GameEngine implements WorldView {
         attackTile: { c: 10, r: 13.5 },
         bedTile: { c: 15, r: 11.0 },
         slotTiles: [
-          [13, 12.8],
-          [15, 12.8],
-          [13, 14.5],
-          [15, 14.5],
-          [13, 16.2],
-          [15, 16.2],
+          [13, 12.55],
+          [15, 12.55],
+          [13, 13.95],
+          [15, 13.95],
+          [13, 15.35],
+          [15, 15.35],
+          [13, 16.75],
+          [15, 16.75],
         ],
       },
       {
@@ -1527,12 +1575,14 @@ export class GameEngine implements WorldView {
         attackTile: { c: 7, r: 26.5 },
         bedTile: { c: 2, r: 28.9 },
         slotTiles: [
-          [2, 23.9],
-          [4, 23.9],
-          [2, 25.5],
-          [4, 25.5],
-          [2, 27.1],
-          [4, 27.1],
+          [2, 23.25],
+          [4, 23.25],
+          [2, 24.65],
+          [4, 24.65],
+          [2, 26.05],
+          [4, 26.05],
+          [2, 27.45],
+          [4, 27.45],
         ],
       },
       {
@@ -1548,12 +1598,14 @@ export class GameEngine implements WorldView {
         attackTile: { c: 10, r: 26.5 },
         bedTile: { c: 15, r: 28.9 },
         slotTiles: [
-          [13, 23.9],
-          [15, 23.9],
-          [13, 25.5],
-          [15, 25.5],
-          [13, 27.1],
-          [15, 27.1],
+          [13, 23.25],
+          [15, 23.25],
+          [13, 24.65],
+          [15, 24.65],
+          [13, 26.05],
+          [15, 26.05],
+          [13, 27.45],
+          [15, 27.45],
         ],
       },
     ];
@@ -1590,10 +1642,23 @@ export class GameEngine implements WorldView {
       doorStressPulse: 0,
       doorZoneAlert: 0,
       doorSuppressedT: 0,
-      slots: d.slotTiles.map(([c, r]) => ({
+      doorBraceWarnT: 0,
+      doorBraceArmed: false,
+      doorBraceFlash: 0,
+      tempClosedT: 0,
+      unclaimedHideout: false,
+      isRuined: false,
+      sosActiveT: 0,
+      sosLastAttackedT: 0,
+      sosPlayerShotMonsterT: 0,
+      sosRescueCdT: 0,
+      slots: d.slotTiles.map(([c, r], idx) => ({
         x: (c + 0.5) * T,
         y: (r + 0.5) * T,
         building: null,
+        locked: idx >= 6,
+        unlockCost: idx >= 6 ? Config.SLOT_UNLOCK_EMERALD_COST : 0,
+        unlockFlash: 0,
       })),
     }));
   }
@@ -1605,6 +1670,8 @@ export class GameEngine implements WorldView {
     this.mode = 'PLAYING';
 
     const profile = accountStorageService.getProfile();
+    this.matchAccountLevel = Math.max(1, Math.min(30, Math.round(profile.level || 1)));
+    this.monsterScaling = computeAccountLevelMonsterScaling(this.matchAccountLevel);
     this.activeSurvivorPerk = profile.equippedSurvivorPerk;
     this.activeMonsterRelic = null;
     this.activeEquippedWeapon = profile.equippedGear.weapon;
@@ -1722,6 +1789,7 @@ export class GameEngine implements WorldView {
       } else {
         const lv = Config.MONSTERS[0];
         const startMonsterHp = this.getScaledMonsterLevelHp(0);
+        const startMonsterDmg = Math.max(12, Math.round(lv.dmg * this.monsterScaling.dmgMult));
         this.monster = {
           id: p.id,
           name: p.name,
@@ -1735,7 +1803,7 @@ export class GameEngine implements WorldView {
           xp: 0,
           hp: startMonsterHp,
           maxHp: startMonsterHp,
-          dmg: lv.dmg,
+          dmg: startMonsterDmg,
           speed: lv.spd,
           state: 'IDLE',
           atkCd: 0,
@@ -1794,10 +1862,21 @@ export class GameEngine implements WorldView {
           dodgeDirY: 0,
           perfectBuffT: 0,
           perfectFlashT: 0,
+          awarenessState: 'PATROL',
+          visionAngle: Math.PI * 0.5,
+          visionRange: 230,
+          visionHalfAngle: 0.58,
+          alertFlashT: 0,
+          woundedEscapeActive: false,
+          hellHealCooldownT: 0,
+          hellHealingActive: false,
+          playerTargetCooldownT: 0,
+          hpSpoilsCrossedMask: 0,
         };
       }
     }
     this.spawnWoodsWave();
+    this.spawnUnclaimedRoomProps();
     this.hellZone.reset(this.monster?.dmg);
     this.monsterSkillEngine.resetForMatch();
     const aiBloodline = selectAiMonsterBloodline();
@@ -1874,13 +1953,30 @@ export class GameEngine implements WorldView {
 
   private claimRoomForSurvivor(s: Survivor, rm: Room): void {
     rm.ownerId = s.id;
+    rm.unclaimedHideout = false;
+    rm.tempClosedT = 0;
+    rm.isRuined = false;
+    rm.doorOpenAmt = 0;
+    const baseCfgHp = Config.DOORS[rm.doorLv].hp;
+    rm.doorMaxHp = s.isPlayer
+      ? Math.max(1, Math.round(baseCfgHp * this.getPlayerContractModifiers().doorHpMult))
+      : baseCfgHp;
+    rm.doorHp = rm.doorMaxHp;
     s.roomId = rm.id;
-    if (s.isPlayer) {
-      const mult = this.getPlayerContractModifiers().doorHpMult;
-      if (mult !== 1) {
-        const baseHp = Config.DOORS[rm.doorLv].hp;
-        rm.doorMaxHp = Math.max(1, Math.round(baseHp * mult));
-        rm.doorHp = rm.doorMaxHp;
+
+    // Relocate any unbroken abandoned crate / faulty generator to a remaining empty room
+    for (let i = 0; i < this.unclaimedProps.length; i++) {
+      const pr = this.unclaimedProps[i];
+      if (!pr.broken && pr.roomId === rm.id) {
+        const spare = this.rooms.find((cand) => cand.ownerId === null && !cand.isRuined);
+        if (spare) {
+          spare.unclaimedHideout = true;
+          spare.doorMaxHp = 115;
+          spare.doorHp = Math.min(spare.doorHp || 115, 115);
+          this.moveUnclaimedPropToRoom(pr, spare);
+        } else {
+          pr.broken = true;
+        }
       }
     }
   }
@@ -1987,6 +2083,29 @@ export class GameEngine implements WorldView {
     const s = this.getPlayerSurvivor();
     if (!s || !s.alive) return { claimedRoom: false, drawerTarget: null };
 
+    // Allow players outside their own room (or already owning a room) to shut/open an unclaimed room's weak door or shoot its prop
+    for (let ri = 0; ri < this.rooms.length; ri++) {
+      const urm = this.rooms[ri];
+      if (urm.ownerId !== null || urm.doorBroken) continue;
+      if (
+        this.isPointInDoorInteractBox(urm, wx, wy) &&
+        this.distanceToDoorBox(urm, s.x, s.y) <= 95
+      ) {
+        if (this.toggleUnclaimedRoomDoor(urm, s)) {
+          return { claimedRoom: false, drawerTarget: null };
+        }
+      }
+    }
+    for (let pi = 0; pi < this.unclaimedProps.length; pi++) {
+      const pr = this.unclaimedProps[pi];
+      if (pr.broken || pr.hp <= 0) continue;
+      if (Math.hypot(wx - pr.x, wy - pr.y) <= 34 && Math.hypot(s.x - pr.x, s.y - pr.y) <= 210) {
+        if (this.firePlayerManualShot(s)) {
+          return { claimedRoom: false, drawerTarget: null };
+        }
+      }
+    }
+
     if (s.roomId === null) {
       for (const r of this.rooms) {
         const insideRoom = wx >= r.x && wx <= r.x + r.w && wy >= r.y && wy <= r.y + r.h;
@@ -2011,10 +2130,17 @@ export class GameEngine implements WorldView {
     if (Math.hypot(wx - r.blackMarketPos.x, wy - r.blackMarketPos.y) <= 32) {
       return { claimedRoom: false, drawerTarget: { type: 'blackMarket' } };
     }
+    let bestSlotIdx = -1;
+    let bestSlotDist = 30;
     for (let i = 0; i < r.slots.length; i++) {
-      if (Math.hypot(wx - r.slots[i].x, wy - r.slots[i].y) <= 30) {
-        return { claimedRoom: false, drawerTarget: { type: 'slot', idx: i } };
+      const dist = Math.hypot(wx - r.slots[i].x, wy - r.slots[i].y);
+      if (dist <= bestSlotDist) {
+        bestSlotDist = dist;
+        bestSlotIdx = i;
       }
+    }
+    if (bestSlotIdx !== -1) {
+      return { claimedRoom: false, drawerTarget: { type: 'slot', idx: bestSlotIdx } };
     }
     return { claimedRoom: false, drawerTarget: null };
   }
@@ -2107,6 +2233,29 @@ export class GameEngine implements WorldView {
 
     const sl = r.slots[target.idx];
     if (!sl) return null;
+    if (sl.locked) {
+      const emeraldCost = sl.unlockCost ?? Config.SLOT_UNLOCK_EMERALD_COST;
+      const canAfford = s.emeralds >= emeraldCost;
+      return {
+        title: 'Locked Build Slot',
+        badge: `💎 ${s.emeralds} EMERALDS`,
+        items: [
+          {
+            id: 'unlock-slot',
+            title: canAfford ? 'Unlock Build Slot' : 'Need Emeralds to Unlock',
+            subtitle: canAfford
+              ? 'Permanently unlock for structures & synergies'
+              : `Requires ${emeraldCost} Emerald (You have ${s.emeralds})`,
+            costLabel: `${emeraldCost} 💎`,
+            enabled: canAfford,
+            allowInsufficientTap: true,
+            command: { type: 'unlockSlot', slotIdx: target.idx },
+            icon: 'emerald',
+            tone: 'emerald',
+          },
+        ],
+      };
+    }
     if (!sl.building) {
       const adjBoost = getSlotOverclockBonus(r, target.idx, true);
       items.push(
@@ -2402,6 +2551,7 @@ export class GameEngine implements WorldView {
             perfectBuffT: Math.max(0, Number((pSurv.perfectBuffT ?? 0).toFixed(2))),
             incomingThreat: survivorIncomingThreat,
             autoFire: this.playerAutoFire,
+            doorBraceWindow: Boolean(room && this.isDoorBraceWindowActive(room)),
           }
         : null,
       monster:
@@ -2571,7 +2721,7 @@ export class GameEngine implements WorldView {
           }
         } else if (cmd.target === 'buildSlot' && r) {
           const sl = r.slots[cmd.slotIdx];
-          if (sl && !sl.building) {
+          if (sl && !sl.locked && !sl.building) {
             const tb = getBuildingTable(cmd.kind);
             if (s.cash >= tb[0].cost) {
               s.cash -= tb[0].cost;
@@ -2611,7 +2761,7 @@ export class GameEngine implements WorldView {
           }
         } else if (cmd.target === 'upgradeSlot' && r) {
           const sl = r.slots[cmd.slotIdx];
-          if (sl && sl.building) {
+          if (sl && !sl.locked && sl.building) {
             const tb = getBuildingTable(sl.building.kind);
             const nx = tb[sl.building.lv + 1];
             if (nx && s.cash >= nx.cost) {
@@ -2636,13 +2786,44 @@ export class GameEngine implements WorldView {
       case 'sellSlot': {
         if (!r) return;
         const sl = r.slots[cmd.slotIdx];
-        if (!sl || !sl.building) return;
+        if (!sl || sl.locked || !sl.building) return;
         const refund = getSellRefund(sl.building.kind, sl.building.lv);
         s.cash += refund;
         sl.building = null;
         if (s.isPlayer) this.audio.play('cash');
         this.spawnParticles(sl.x, sl.y - 6, '#facc15', 9, 75);
         this.spawnFloat(sl.x, sl.y - 18, `SOLD +$${refund}`, '#fde047');
+        break;
+      }
+      case 'unlockSlot': {
+        if (!r || !s.isPlayer) return;
+        const sl = r.slots[cmd.slotIdx];
+        if (!sl || !sl.locked) return;
+        const emeraldCost = sl.unlockCost ?? Config.SLOT_UNLOCK_EMERALD_COST;
+        if (s.emeralds < emeraldCost) {
+          this.audio.play('click');
+          this.spawnFloat(sl.x, sl.y - 20, 'Need Emeralds', '#fbbf24');
+          this.onEventFeed?.(
+            `Need ${emeraldCost} Emerald${emeraldCost > 1 ? 's' : ''} to unlock slot`,
+            'warn',
+          );
+          return;
+        }
+        s.emeralds -= emeraldCost;
+        sl.locked = false;
+        sl.unlockFlash = 1.0;
+        this.audio.play('slotUnlock');
+        this.shockwaves.push({
+          x: sl.x,
+          y: sl.y,
+          r: 6,
+          maxR: 48,
+          col: '#34d399',
+          a: 0.95,
+        });
+        this.spawnParticles(sl.x, sl.y - 4, '#34d399', 14, 96);
+        this.spawnFloat(sl.x, sl.y - 20, 'SLOT UNLOCKED!', '#6ee7b7');
+        this.onEventFeed?.('Room build slot permanently unlocked!', 'info');
         break;
       }
       case 'toggleHunt':
@@ -2680,6 +2861,23 @@ export class GameEngine implements WorldView {
         break;
       case 'emergencyRepair': {
         if (!r || r.doorBroken || !this.inOwnRoom(s)) return;
+        if (this.isDoorBraceWindowActive(r)) {
+          r.doorBraceArmed = true;
+          r.doorBraceFlash = 1.0;
+          this.forceHudSync = true;
+          if (s.isPlayer) this.audio.play('parryBrace', 0.85);
+          this.shockwaves.push({
+            x: r.door.x,
+            y: r.door.y,
+            r: 8,
+            maxR: 54,
+            col: '#38bdf8',
+            a: 0.9,
+          });
+          this.spawnParticles(r.door.x, r.door.y, '#38bdf8', 10, 115);
+          this.spawnFloat(r.door.x, r.door.y - 26, 'BRACED!', '#38bdf8');
+          break;
+        }
         if (r.doorHp >= r.doorMaxHp || r.repairCd > 0 || r.repairActiveT > 0) return;
 
         const nightOwlMult =
@@ -2784,6 +2982,9 @@ export class GameEngine implements WorldView {
     for (let ri = 0; ri < this.rooms.length; ri++) {
       const rm = this.rooms[ri];
       if (rm.doorBroken) continue;
+      if (rm.ownerId === null && rm.doorOpenAmt > 0.55 && !(rm.tempClosedT && rm.tempClosedT > 0)) {
+        continue;
+      }
       const in1 =
         x1 >= rm.x && x1 <= rm.x + rm.w && y1 >= rm.y && y1 <= rm.y + rm.h;
       const in2 =
@@ -2813,6 +3014,9 @@ export class GameEngine implements WorldView {
       for (let ri = 0; ri < this.rooms.length; ri++) {
         const rm = this.rooms[ri];
         if (rm.doorBroken) continue;
+        if (rm.ownerId === null && rm.doorOpenAmt > 0.55 && !(rm.tempClosedT && rm.tempClosedT > 0)) {
+          continue;
+        }
         const startIn =
           x1 >= rm.x && x1 <= rm.x + rm.w && y1 >= rm.y && y1 <= rm.y + rm.h;
         if (
@@ -2834,8 +3038,9 @@ export class GameEngine implements WorldView {
     const clampedLv = Math.min(safeLv, Config.MONSTERS.length - 1);
     const baseCfgHp = Config.MONSTERS[clampedLv].hp;
     const extraLevels = Math.max(0, safeLv - (Config.MONSTERS.length - 1));
-    const highLevelMult = extraLevels > 0 ? 1 + extraLevels * 0.22 : 1;
-    return Math.round(baseCfgHp * (MONSTER_BASE_HP_MULT + safeLv * MONSTER_HP_LEVEL_BONUS) * highLevelMult);
+    const highLevelMult = extraLevels > 0 ? 1 + extraLevels * 0.2 : 1;
+    const accountHpMult = this.monsterScaling.hpMult;
+    return Math.round(baseCfgHp * accountHpMult * (1 + safeLv * MONSTER_HP_LEVEL_BONUS) * highLevelMult);
   }
 
   private hasClearDoorWallLineOfSight(x1: number, y1: number, x2: number, y2: number): boolean {
@@ -2976,6 +3181,9 @@ export class GameEngine implements WorldView {
     for (let ri = 0; ri < this.rooms.length; ri++) {
       const rm = this.rooms[ri];
       if (rm.doorBroken) continue;
+      if (rm.ownerId === null && rm.doorOpenAmt > 0.55 && !(rm.tempClosedT && rm.tempClosedT > 0)) {
+        continue;
+      }
       const targetIn =
         target.x >= rm.x &&
         target.x <= rm.x + rm.w &&
@@ -3030,6 +3238,23 @@ export class GameEngine implements WorldView {
     return best;
   }
 
+  private findNearestUnclaimedProp(x: number, y: number, maxRange: number): UnclaimedRoomProp | null {
+    let best: UnclaimedRoomProp | null = null;
+    let bestDSq = maxRange * maxRange;
+    for (let i = 0; i < this.unclaimedProps.length; i++) {
+      const pr = this.unclaimedProps[i];
+      if (pr.broken || pr.hp <= 0) continue;
+      const dx = pr.x - x;
+      const dy = pr.y - y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq > bestDSq) continue;
+      if (this.isSegmentBlockedByWallOrClosedDoor(x, y, pr.x, pr.y)) continue;
+      bestDSq = dSq;
+      best = pr;
+    }
+    return best;
+  }
+
   private getSurvivorAimAngle(s: Survivor): number {
     if (Math.hypot(s.vx, s.vy) > 0.15) {
       return Math.atan2(s.vy, s.vx);
@@ -3044,14 +3269,17 @@ export class GameEngine implements WorldView {
     if (s.gunLv > 0) {
       return this.tryFireShotgun(s, true);
     }
-    if (!this.inOwnRoom(s) && isPointInForest(s.x, s.y)) {
+    if (
+      !this.inOwnRoom(s) &&
+      (isPointInForest(s.x, s.y) || this.findNearestUnclaimedProp(s.x, s.y, 210) !== null)
+    ) {
       return this.tryFireStandardCrateShot(s, true);
     }
     return false;
   }
 
   private tryFireStandardCrateShot(s: Survivor, manual: boolean): boolean {
-    if (!s.alive || s.shootCd > 0 || s.stunT > 0 || s.isSleeping || this.inOwnRoom(s) || !isPointInForest(s.x, s.y)) {
+    if (!s.alive || s.shootCd > 0 || s.stunT > 0 || s.isSleeping || this.inOwnRoom(s)) {
       return false;
     }
     const fallbackAng = this.getSurvivorAimAngle(s);
@@ -3059,18 +3287,22 @@ export class GameEngine implements WorldView {
     let oy = s.y - 12;
     const hasRifle = s.isPlayer && this.activeEquippedWeapon === 'rifle';
     const range = manual ? 210 : hasRifle ? 165 : 92;
-    const nearCrate = this.findNearestForestCrate(ox, oy, range);
-    if (!nearCrate && !(manual && s.isPlayer)) return false;
+    const inForest = isPointInForest(s.x, s.y);
+    const nearCrate = inForest ? this.findNearestForestCrate(ox, oy, range) : null;
+    const nearUnclaimed = !nearCrate ? this.findNearestUnclaimedProp(ox, oy, range) : null;
+    const propTarget = nearCrate ?? nearUnclaimed;
+    if (!inForest && !propTarget) return false;
+    if (!propTarget && !(manual && s.isPlayer)) return false;
 
     s.shootCd = 0.55;
     s.fireT = 0.16;
     let crateDist = 155;
     let ang = fallbackAng;
-    if (nearCrate) {
-      s.facing = nearCrate.x >= ox ? 1 : -1;
-      crateDist = Math.max(12, Math.hypot(nearCrate.x - ox, nearCrate.y - oy));
+    if (propTarget) {
+      s.facing = propTarget.x >= ox ? 1 : -1;
+      crateDist = Math.max(12, Math.hypot(propTarget.x - ox, propTarget.y - oy));
       const botJitter = !s.isPlayer ? (Math.random() - 0.5) * BOT_AIM_JITTER_CRATE : 0;
-      ang = Math.atan2(nearCrate.y - oy, nearCrate.x - ox) + botJitter;
+      ang = Math.atan2(propTarget.y - oy, propTarget.x - ox) + botJitter;
     } else {
       ox = s.x + Math.cos(fallbackAng) * 10;
       oy = s.y - 12 + Math.sin(fallbackAng) * 6;
@@ -3087,14 +3319,14 @@ export class GameEngine implements WorldView {
       ty: oy + Math.sin(ang) * crateDist,
       speed: 580,
       dmg: STANDARD_CRATE_HIT_DMG,
-      col: '#e2e8f0',
+      col: nearUnclaimed?.kind === 'faulty_generator' ? '#38bdf8' : '#e2e8f0',
       isPlayer: s.isPlayer,
       laser: false,
       knockback: 0,
       source: 'turret',
       shooterId: s.id,
     };
-    if (nearCrate) this.crateTargetedProjectiles.add(proj);
+    if (propTarget) this.crateTargetedProjectiles.add(proj);
     this.projectiles.push(proj);
     if (s.isPlayer) {
       this.audio.play('turret', 0.55);
@@ -3162,9 +3394,8 @@ export class GameEngine implements WorldView {
       this.audio.play('turret', manual ? 0.72 : 0.55);
       if (manual) this.shake = Math.max(this.shake, 1.4);
     }
-    if (isPointInForest(ox, oy)) {
-      this.emitNoiseRipple(ox, oy, 230, '#fb7185', s.id);
-    }
+    // Emit local Sound Ripple for gunfire in both Mansion corridors & Forest wings (local hearing range only)
+    this.emitNoiseRipple(ox, oy, 235, '#fb7185', s.id);
     this.spawnParticles(ox + Math.cos(ang) * 10, oy + Math.sin(ang) * 10, '#fda4af', 3, 95);
   }
 
@@ -3267,18 +3498,20 @@ export class GameEngine implements WorldView {
         return true;
       }
 
-      if (!monsterInRange && isPointInForest(s.x, s.y)) {
-        const nearCrate = this.findNearestForestCrate(ox, oy, combatRange);
-        if (nearCrate) {
+      if (!monsterInRange) {
+        const nearProp = isPointInForest(s.x, s.y)
+          ? this.findNearestForestCrate(ox, oy, combatRange)
+          : this.findNearestUnclaimedProp(ox, oy, combatRange);
+        if (nearProp) {
           if (isRifle) {
-            this.fireRifleRound(s, ox, oy, nearCrate.x, nearCrate.y, manual, undefined, true);
+            this.fireRifleRound(s, ox, oy, nearProp.x, nearProp.y, manual, undefined, true);
           } else {
             this.fireShotgunPellets(
               s,
               ox,
               oy,
-              nearCrate.x,
-              nearCrate.y,
+              nearProp.x,
+              nearProp.y,
               manual,
               undefined,
               true,
@@ -3507,9 +3740,8 @@ export class GameEngine implements WorldView {
       this.audio.play('shotgun');
       if (manual) this.shake = Math.max(this.shake, 3.2);
     }
-    if (isPointInForest(ox, oy)) {
-      this.emitNoiseRipple(ox, oy, 290, perfectEmpower ? '#38bdf8' : '#fbbf24', s.id);
-    }
+    // Emit local Sound Ripple for shotgun blasts in both Mansion corridors & Forest wings
+    this.emitNoiseRipple(ox, oy, 285, perfectEmpower ? '#38bdf8' : '#fbbf24', s.id);
     this.spawnParticles(
       ox + Math.cos(baseAng) * 10,
       oy + Math.sin(baseAng) * 10,
@@ -3655,6 +3887,157 @@ export class GameEngine implements WorldView {
     }
   }
 
+  private isDoorBraceWindowActive(rm: Room): boolean {
+    return Boolean(!rm.doorBroken && (rm.doorBraceWarnT ?? 0) > 0 && !rm.doorBraceArmed);
+  }
+
+  private getUnclaimedPropAnchor(rm: Room): { x: number; y: number } {
+    return {
+      x: rm.x + (rm.side === 'left' ? rm.w * 0.48 : rm.w * 0.52),
+      y: rm.y + rm.h * 0.56,
+    };
+  }
+
+  private moveUnclaimedPropToRoom(prop: UnclaimedRoomProp, rm: Room): void {
+    const pt = this.getUnclaimedPropAnchor(rm);
+    prop.roomId = rm.id;
+    prop.x = pt.x;
+    prop.y = pt.y;
+  }
+
+  private spawnUnclaimedRoomProps(): void {
+    this.unclaimedProps = [];
+    const emptyRooms = this.rooms.filter((rm) => rm.ownerId === null && !rm.isRuined);
+    if (emptyRooms.length === 0) return;
+    const kinds: UnclaimedRoomProp['kind'][] = ['supply_crate', 'faulty_generator'];
+    for (let i = 0; i < Math.min(2, emptyRooms.length); i++) {
+      const rm = emptyRooms[emptyRooms.length - 1 - i];
+      const kind = kinds[i % kinds.length];
+      rm.unclaimedHideout = true;
+      rm.doorMaxHp = 115;
+      rm.doorHp = 115;
+      rm.doorOpenAmt = 0;
+      rm.tempClosedT = 0;
+      const pt = this.getUnclaimedPropAnchor(rm);
+      const maxHp = kind === 'faulty_generator' ? 75 : 50;
+      this.unclaimedProps.push({
+        id: this.nextWoodsEntityId++,
+        roomId: rm.id,
+        kind,
+        x: pt.x,
+        y: pt.y,
+        radius: 17,
+        hp: maxHp,
+        maxHp,
+        hitT: 0,
+        broken: false,
+        sparkT: Math.random() * 0.6,
+        cashReward: kind === 'faulty_generator' ? 58 : 42,
+      });
+    }
+  }
+
+  private toggleUnclaimedRoomDoor(rm: Room, actor: Survivor): boolean {
+    if (rm.ownerId !== null || rm.doorBroken) return false;
+    if ((rm.tempClosedT ?? 0) > 0) {
+      rm.tempClosedT = 0;
+      this.audio.play('gateCreak', 0.65);
+      if (actor.isPlayer) {
+        this.spawnFloat(rm.door.x, rm.door.y - 28, 'DOOR UNLATCHED', '#cbd5e1');
+      }
+      return true;
+    }
+    rm.unclaimedHideout = true;
+    rm.doorMaxHp = Math.min(rm.doorMaxHp || 115, 115);
+    rm.doorHp = Math.min(rm.doorHp || 115, rm.doorMaxHp);
+    rm.tempClosedT = 7.5;
+    rm.doorOpenAmt = 0;
+    this.audio.play('doorGroan', 0.72);
+    this.spawnParticles(rm.door.x, rm.door.y, '#94a3b8', 6, 65);
+    if (actor.isPlayer) {
+      this.spawnFloat(rm.door.x, rm.door.y - 28, 'HIDEOUT SHUT 7.5s!', '#38bdf8');
+      this.onEventFeed?.('Latched unclaimed hideout door temporarily — line-of-sight broken!', 'info');
+    }
+    return true;
+  }
+
+  applyDamageToUnclaimedProp(
+    prop: UnclaimedRoomProp,
+    amount: number,
+    shooterId?: string,
+  ): boolean {
+    if (prop.broken || prop.hp <= 0 || amount <= 0) return false;
+    const isPlayerShot = Boolean(shooterId && shooterId === this.getPlayerSurvivor()?.id);
+    prop.hp = Math.max(0, prop.hp - amount);
+    prop.hitT = 0.16;
+
+    if (prop.kind === 'faulty_generator') {
+      this.spawnParticles(prop.x, prop.y - 4, '#38bdf8', 5, 95);
+      this.spawnParticles(prop.x, prop.y - 4, '#fde047', 3, 75);
+    } else {
+      this.spawnParticles(prop.x, prop.y, '#d97706', 4, 80);
+    }
+    if (isPlayerShot) {
+      this.audio.play('click', 0.65);
+    }
+
+    if (prop.hp <= 0) {
+      prop.broken = true;
+      this.shockwaves.push({
+        x: prop.x,
+        y: prop.y,
+        r: 8,
+        maxR: prop.kind === 'faulty_generator' ? 54 : 38,
+        col: prop.kind === 'faulty_generator' ? '#38bdf8' : '#fbbf24',
+        a: 0.85,
+      });
+      this.spawnParticles(
+        prop.x,
+        prop.y,
+        prop.kind === 'faulty_generator' ? '#38bdf8' : '#fbbf24',
+        prop.kind === 'faulty_generator' ? 14 : 10,
+        115,
+      );
+      const pileCount = prop.kind === 'faulty_generator' ? 2 : 1;
+      const perPile = Math.max(18, Math.round(prop.cashReward / pileCount));
+      const baseAngle = Math.random() * Math.PI * 2;
+      for (let i = 0; i < pileCount; i++) {
+        const ang = baseAngle + (i / pileCount) * Math.PI * 2;
+        const spd = 68 + Math.random() * 28;
+        this.forestPickups.push({
+          id: this.nextWoodsEntityId++,
+          x: prop.x,
+          y: prop.y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          kind: 'cash',
+          amount: perPile,
+          zone: 1,
+          collectDelay: 0.16,
+          collected: false,
+        });
+      }
+      this.emitNoiseRipple(
+        prop.x,
+        prop.y,
+        prop.kind === 'faulty_generator' ? 265 : 195,
+        prop.kind === 'faulty_generator' ? '#38bdf8' : '#fbbf24',
+        shooterId,
+      );
+      if (isPlayerShot) {
+        this.audio.play('noiseRipple', 0.55);
+      }
+      this.spawnFloat(
+        prop.x,
+        prop.y - 22,
+        prop.kind === 'faulty_generator' ? `SHORTED! +$${prop.cashReward}` : `LOOT! +$${prop.cashReward}`,
+        prop.kind === 'faulty_generator' ? '#7dd3fc' : '#fde047',
+      );
+      return true;
+    }
+    return false;
+  }
+
   applyDamageToZombie(
     z: WoodlandZombie,
     amount: number,
@@ -3756,19 +4139,17 @@ export class GameEngine implements WorldView {
     if (!m || m.hp <= 0 || amount <= 0) return 0;
 
     const turretGunAdjusted = opts?.fromTurretOrGun
-      ? amount * MONSTER_TURRET_GUN_DMG_MULT
+      ? amount * this.monsterScaling.turretDamageTakenMult
       : amount;
     const firearmAdjusted = opts?.fromFirearm
       ? turretGunAdjusted * this.monsterSkillEngine.getFirearmDamageMultiplier()
       : turretGunAdjusted;
-    // Heavy Juggernaut Siege Armor: 22% DR against room turrets/firearms while actively besieging a door
+    // Account-scaled siege armor (0% at Lv.1-4 so early turrets hit at full power; up to 12% at Lv.30)
     const siegeArmorMult =
       (m.siegeArmorT ?? 0) > 0 && (opts?.fromTurretOrGun || opts?.fromFirearm)
-        ? 1 - MONSTER_SIEGE_ARMOR_DR
+        ? 1 - this.monsterScaling.siegeArmorDr
         : 1;
-    // Soften micro-frame simultaneous multi-source bursts so sieges stay tense rather than instant deletion
-    const burstDampen = m.hitT > 0.08 && (opts?.fromTurretOrGun || opts?.fromFirearm) ? 0.84 : 1;
-    const scaledAmount = firearmAdjusted * siegeArmorMult * burstDampen;
+    const scaledAmount = firearmAdjusted * siegeArmorMult;
     const dealt = Math.min(m.hp, scaledAmount);
     m.hp = Math.max(0, m.hp - dealt);
     m.hitT = 0.14;
@@ -3776,8 +4157,30 @@ export class GameEngine implements WorldView {
     this.hellZone.markMonsterCombat();
     this.monsterRaceEngine.onMonsterDamaged(m, this.monsterRaceHooks);
 
+    // Check major Monster HP damage thresholds (75%, 50%, 25%) -> drop one-time Cash/Emerald spoils!
+    this.checkMonsterHpThresholdSpoils(m);
+
     if (fromPlayer && this.playerRole === 'survivor') {
       this.stats.dmg += dealt;
+      if (opts?.fromFirearm) {
+        for (let ri = 0; ri < this.rooms.length; ri++) {
+          const rm = this.rooms[ri];
+          if (!rm.ownerId || rm.doorBroken || rm.isRuined) continue;
+          let isBotRoom = false;
+          for (let si = 0; si < this.survivors.length; si++) {
+            const sv = this.survivors[si];
+            if (sv.id === rm.ownerId && sv.alive && !sv.isPlayer) {
+              isBotRoom = true;
+              break;
+            }
+          }
+          if (!isBotRoom) continue;
+          const sosHot = (rm.sosActiveT ?? 0) > 0 || (rm.sosLastAttackedT ?? 0) > 0;
+          if (sosHot && this.distanceToDoorBox(rm, m.x, m.y) <= 175) {
+            rm.sosPlayerShotMonsterT = 5.5;
+          }
+        }
+      }
     }
 
     if (
@@ -3810,6 +4213,86 @@ export class GameEngine implements WorldView {
     return dealt;
   }
 
+  /**
+   * Drops collectible Cash & Emerald spoils near the fight whenever the Monster crosses
+   * major HP thresholds (75%, 50%, 25%). Tracked via one-time bitmask so healing never farms infinite drops.
+   */
+  private checkMonsterHpThresholdSpoils(m: Monster): void {
+    if (m.maxHp <= 0) return;
+    const pct = m.hp / m.maxHp;
+    let mask = m.hpSpoilsCrossedMask ?? 0;
+
+    const dropSpoils = (cashCount: number, cashMin: number, cashMax: number, dropEmerald: boolean, label: string) => {
+      const baseAng = Math.random() * Math.PI * 2;
+      const totalDrops = cashCount + (dropEmerald ? 1 : 0);
+      let idx = 0;
+      for (let i = 0; i < cashCount; i++) {
+        if (this.forestPickups.length >= FOREST_PICKUPS_MAX_ACTIVE) break;
+        const ang = baseAng + (idx / totalDrops) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+        const spd = 92 + Math.random() * 44;
+        const amt = rollIntInclusive(cashMin, cashMax, Math.random);
+        this.forestPickups.push({
+          id: this.nextWoodsEntityId++,
+          x: m.x,
+          y: m.y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          kind: 'cash',
+          amount: amt,
+          zone: 1,
+          collectDelay: 0.24,
+          collected: false,
+        });
+        idx++;
+      }
+      if (dropEmerald && this.forestPickups.length < FOREST_PICKUPS_MAX_ACTIVE) {
+        const ang = baseAng + (idx / totalDrops) * Math.PI * 2;
+        const spd = 108 + Math.random() * 38;
+        this.forestPickups.push({
+          id: this.nextWoodsEntityId++,
+          x: m.x,
+          y: m.y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          kind: 'emerald',
+          amount: 1,
+          zone: 2,
+          collectDelay: 0.24,
+          collected: false,
+        });
+      }
+      this.audio.play('spoilDrop', 0.85);
+      this.spawnParticles(m.x, m.y - 8, dropEmerald ? '#34d399' : '#fde047', 10, 105);
+      this.spawnFloat(m.x, m.y - 34, label, dropEmerald ? '#34d399' : '#fde047');
+    };
+
+    if (pct <= 0.75 && (mask & 1) === 0) {
+      mask |= 1;
+      dropSpoils(2, 22, 30, false, 'SPOILS DROPPED!');
+    }
+    if (pct <= 0.5 && (mask & 2) === 0) {
+      mask |= 2;
+      dropSpoils(2, 28, 38, true, 'EMERALD SPOILS!');
+    }
+    if (pct <= 0.25 && (mask & 4) === 0) {
+      mask |= 4;
+      dropSpoils(2, 36, 48, true, 'CRITICAL SPOILS!');
+    }
+    m.hpSpoilsCrossedMask = mask;
+  }
+
+  private spawnMonsterBloodDrop(x: number, y: number): void {
+    const drop = this.monsterBloodPool[this.monsterBloodCursor];
+    this.monsterBloodCursor = (this.monsterBloodCursor + 1) % this.monsterBloodPool.length;
+    drop.active = true;
+    drop.x = x + (Math.random() - 0.5) * 10;
+    drop.y = y + 4 + (Math.random() - 0.5) * 8;
+    drop.r = 4.2 + Math.random() * 3.2;
+    drop.maxLife = 12.5;
+    drop.life = 12.5;
+    drop.seed = Math.random() * 6.283;
+  }
+
   private monsterCmd(cmd: GameCommand): void {
     const m = this.monster;
     if (!m || m.hp <= 0) return;
@@ -3818,6 +4301,59 @@ export class GameEngine implements WorldView {
       m.vx = cmd.dx;
       m.vy = cmd.dy;
       if (Math.abs(cmd.dx) > 0.1) m.facing = cmd.dx > 0 ? 1 : -1;
+    } else if (cmd.type === 'monsterAwareness') {
+      const prevState = m.awarenessState ?? 'PATROL';
+      const prevWounded = Boolean(m.woundedEscapeActive);
+      m.awarenessState = cmd.awarenessState;
+      m.visionAngle = cmd.visionAngle;
+      m.visionRange = cmd.visionRange;
+      m.visionHalfAngle = cmd.visionHalfAngle;
+      m.woundedEscapeActive = cmd.woundedEscapeActive;
+      m.playerTargetCooldownT = cmd.playerTargetCooldownT;
+      m.investigateX = cmd.investigateX;
+      m.investigateY = cmd.investigateY;
+
+      const prox = Math.max(0.32, this.getMonsterThreatProximity());
+      if (cmd.awarenessState === 'CHASE') {
+        if (prevState !== 'CHASE') {
+          m.hunterChaseActive = true;
+          m.alertFlashT = 0.65;
+          m.roarT = Math.max(m.roarT, 0.42);
+          this.audio.play('monsterAlert', prox);
+          this.shake = Math.max(this.shake, 4.5);
+          this.shockwaves.push({
+            x: m.x,
+            y: m.y,
+            r: 12,
+            maxR: 110,
+            col: '#e11d48',
+            a: 0.85,
+          });
+          if (cmd.spottedPlayer) {
+            this.onEventFeed?.('SPOTTED IN MONSTER VISION — BREAK LINE OF SIGHT!', 'danger');
+          }
+        }
+      } else {
+        m.hunterChaseActive = false;
+        if (cmd.awarenessState === 'INVESTIGATE' && prevState === 'PATROL') {
+          m.alertFlashT = 0.5;
+          this.audio.play('monsterInvestigate', prox);
+        }
+      }
+
+      if (cmd.woundedEscapeActive && !prevWounded) {
+        this.audio.play('monsterWounded', Math.max(0.45, prox));
+        this.spawnFloat(m.x, m.y - 36, 'WOUNDED — RETREATING!', '#f43f5e');
+        if (!this.monsterWoundedBannerSent) {
+          this.monsterWoundedBannerSent = true;
+          this.onEventFeed?.(
+            'Monster is WOUNDED and limping toward the Hell Zone — hunt it down!',
+            'warn',
+          );
+        }
+      } else if (!cmd.woundedEscapeActive && prevWounded) {
+        this.monsterWoundedBannerSent = false;
+      }
     } else if (cmd.type === 'attack') {
       this.monsterTryAttack(true);
     } else if (cmd.type === 'dodge') {
@@ -3976,18 +4512,60 @@ export class GameEngine implements WorldView {
     const dropInsideRoom = Boolean(rm && (this.inRoom(s.x, s.y, rm) || rm.doorBroken));
     const dropX = dropInsideRoom && rm ? rm.x + rm.w * 0.5 : s.x;
     const dropY = dropInsideRoom && rm ? rm.y + rm.h * 0.5 : s.y;
-    const spillCash = Math.max(40, Math.floor(s.cash));
+    let scrapCash = 0;
+    if (!s.isPlayer && rm) {
+      rm.isRuined = true;
+      rm.doorBroken = true;
+      rm.doorHp = 0;
+      rm.doorOpenAmt = 1;
+      rm.sosActiveT = 0;
+      rm.sosLastAttackedT = 0;
+      rm.sosPlayerShotMonsterT = 0;
+      rm.doorBraceWarnT = 0;
+      rm.doorBraceArmed = false;
+      rm.powerCutT = 0;
+      for (let si = 0; si < rm.slots.length; si++) {
+        const sl = rm.slots[si];
+        if (sl.building) {
+          scrapCash += Math.max(12, Math.round(getSellRefund(sl.building.kind, sl.building.lv) * 0.45));
+          sl.building = null;
+        }
+      }
+    }
+    const spillCash = Math.max(40, Math.floor(s.cash)) + scrapCash;
     const spillEmeralds = Math.max(0, Math.floor(s.emeralds));
     s.cash = 0;
     s.emeralds = 0;
 
-    this.ruinLoot.push({
-      id: this.nextRuinLootId++,
-      x: dropX,
-      y: dropY,
-      cash: spillCash,
-      emeralds: 0,
-    });
+    if (!s.isPlayer && rm) {
+      const pileOffsets: Array<[number, number]> = [
+        [rm.x + rm.w * 0.3, rm.y + rm.h * 0.36],
+        [rm.x + rm.w * 0.68, rm.y + rm.h * 0.52],
+        [rm.x + rm.w * 0.44, rm.y + rm.h * 0.72],
+      ];
+      const basePerPile = Math.max(15, Math.floor(spillCash / pileOffsets.length));
+      const rem = Math.max(0, spillCash - basePerPile * pileOffsets.length);
+      for (let pi = 0; pi < pileOffsets.length; pi++) {
+        const [px, py] = pileOffsets[pi];
+        this.ruinLoot.push({
+          id: this.nextRuinLootId++,
+          x: px,
+          y: py,
+          cash: basePerPile + (pi === 0 ? rem : 0),
+          emeralds: 0,
+        });
+      }
+      this.spawnParticles(rm.x + rm.w * 0.5, rm.y + rm.h * 0.5, '#facc15', 14, 115);
+      this.onEventFeed?.(`${s.name}'s room fell into a LOOTABLE RUIN!`, 'warn');
+    } else {
+      this.ruinLoot.push({
+        id: this.nextRuinLootId++,
+        x: dropX,
+        y: dropY,
+        cash: spillCash,
+        emeralds: 0,
+      });
+    }
 
     // PUBG-Style Death Loot Drop: spill 100% of carried & staked Emeralds onto the ground
     if (spillEmeralds > 0) {
@@ -4431,6 +5009,9 @@ export class GameEngine implements WorldView {
       for (let ri = 0; ri < this.rooms.length; ri++) {
         const rm = this.rooms[ri];
         if (rm.doorBroken) continue;
+        if (rm.ownerId === null && rm.doorOpenAmt > 0.55 && !(rm.tempClosedT && rm.tempClosedT > 0)) {
+          continue;
+        }
         if (baitDoorFilter !== null && rm.id !== baitDoorFilter) continue;
         const dBox = this.distanceToDoorBox(rm, m.x, m.y);
         if (dBox <= bestDoorDist) {
@@ -4439,15 +5020,28 @@ export class GameEngine implements WorldView {
         }
       }
       if (bestDoorRm) {
+        const pSurv = this.getPlayerSurvivor();
+        const isPlayerDoor = Boolean(pSurv && bestDoorRm.ownerId === pSurv.id);
+        const targetDoorWindupDur = isPlayerDoor ? (frenzy ? 0.30 : 0.38) : doorWindupDur;
         m.atkPhase = 'windup';
-        m.atkWindupDur = doorWindupDur;
-        m.atkPhaseT = doorWindupDur;
+        m.atkWindupDur = targetDoorWindupDur;
+        m.atkPhaseT = targetDoorWindupDur;
         m.atkHeading = Math.atan2(bestDoorRm.door.y - m.y, bestDoorRm.door.x - m.x);
         m.facing = bestDoorRm.door.x >= m.x ? 1 : -1;
         m.atkTargetType = 'door';
         m.atkTargetId = bestDoorRm.id;
         m.atkManual = manual;
         m.siegeArmorT = Math.max(m.siegeArmorT ?? 0, 1.6);
+        if (isPlayerDoor) {
+          bestDoorRm.doorBraceWarnT = targetDoorWindupDur;
+          bestDoorRm.doorBraceArmed = false;
+          this.forceHudSync = true;
+        } else if (bestDoorRm.ownerId !== null) {
+          bestDoorRm.sosLastAttackedT = 5.0;
+          if (bestDoorRm.doorHp / Math.max(1, bestDoorRm.doorMaxHp) <= 0.42) {
+            bestDoorRm.sosActiveT = Math.max(bestDoorRm.sosActiveT ?? 0, 4.5);
+          }
+        }
         const prox = m.isPlayer ? 0.85 : Math.max(0.24, this.getMonsterThreatProximity());
         this.audio.play('clawWindup', prox);
         return;
@@ -4612,6 +5206,9 @@ export class GameEngine implements WorldView {
         for (let ri = 0; ri < this.rooms.length; ri++) {
           const rm = this.rooms[ri];
           if (rm.doorBroken) continue;
+          if (rm.ownerId === null && rm.doorOpenAmt > 0.55 && !(rm.tempClosedT && rm.tempClosedT > 0)) {
+            continue;
+          }
           const dBox = this.distanceToDoorBox(rm, m.x, m.y);
           if (dBox <= bestDist) {
             bestDist = dBox;
@@ -4622,13 +5219,17 @@ export class GameEngine implements WorldView {
 
       if (targetRm) {
         const rm = targetRm;
+        rm.doorBraceWarnT = 0;
+        const braced = Boolean(rm.doorBraceArmed);
+        rm.doorBraceArmed = false;
+
         m.facing = rm.door.x >= m.x ? 1 : -1;
         const dDist = Math.max(1, Math.hypot(rm.door.x - m.x, rm.door.y - m.y));
         const dDirX = (rm.door.x - m.x) / dDist;
         const dDirY = (rm.door.y - m.y) / dDist;
-        m.lungeX = dDirX * 24;
-        m.lungeY = dDirY * 24;
-        m.siegeArmorT = 1.75;
+        m.lungeX = dDirX * (braced ? 10 : 24);
+        m.lungeY = dDirY * (braced ? 10 : 24);
+        m.siegeArmorT = braced ? 0 : 1.75;
         m.stuckTimer = 0;
         m.lastCheckX = m.x;
         m.lastCheckY = m.y;
@@ -4656,7 +5257,25 @@ export class GameEngine implements WorldView {
             siegeProc = true;
           }
         }
-        if (doorStrike.isCrit) {
+        if (braced) {
+          actualDoorDmg = Math.max(1, Math.round(actualDoorDmg * 0.5));
+          rm.doorBraceFlash = 1.0;
+          m.stunT = Math.max(m.stunT, 1.45);
+          m.atkCd = Math.max(m.atkCd, 1.55);
+          this.nav.moveWithCollision(m, -dDirX * 18, -dDirY * 18, this.rooms, true);
+          this.audio.play('parryBrace', 1.0);
+          this.shockwaves.push({
+            x: rm.door.x,
+            y: rm.door.y,
+            r: 10,
+            maxR: 72,
+            col: '#38bdf8',
+            a: 0.95,
+          });
+          this.spawnParticles(rm.door.x, rm.door.y, '#38bdf8', 14, 150);
+          this.spawnFloat(rm.door.x, rm.door.y - 46, 'PARRY BRACE! -50% · STAGGERED!', '#38bdf8');
+          this.forceHudSync = true;
+        } else if (doorStrike.isCrit) {
           this.spawnFloat(rm.door.x, rm.door.y - 44, 'CRUSHING BLOW 2.5X!', '#fb923c');
         }
 
@@ -4718,8 +5337,8 @@ export class GameEngine implements WorldView {
           ang: Math.atan2(rm.door.y - m.y, rm.door.x - m.x),
           life: 0.26,
           maxLife: 0.26,
-          col: perfectEmpower ? '#fbbf24' : undefined,
-          kind: perfectEmpower ? 'perfect' : 'claw',
+          col: braced ? '#38bdf8' : perfectEmpower ? '#fbbf24' : undefined,
+          kind: braced || perfectEmpower ? 'perfect' : 'claw',
         });
         this.shockwaves.push({
           x: rm.door.x,
@@ -4736,12 +5355,17 @@ export class GameEngine implements WorldView {
         if (nextRatio < 0.5) {
           this.spawnParticles(rm.door.x, rm.door.y, '#f43f5e', 4, 110);
         }
-        this.spawnFloat(rm.door.x, rm.door.y - 24, `-${actualDoorDmg}`, '#fda4af');
+        this.spawnFloat(rm.door.x, rm.door.y - 24, `-${actualDoorDmg}`, braced ? '#38bdf8' : '#fda4af');
         this.addMonsterXp(Config.MONSTER_DOOR_XP);
         if (m.isPlayer) this.stats.dmg += actualDoorDmg;
 
         if (rm.doorHp <= 0) {
           rm.doorBroken = true;
+          rm.sosActiveT = 0;
+          rm.sosLastAttackedT = 0;
+          rm.sosPlayerShotMonsterT = 0;
+          rm.doorBraceWarnT = 0;
+          rm.doorBraceArmed = false;
           if (m.isPlayer) {
             this.stats.doorsBreached += 1;
           }
@@ -4762,6 +5386,12 @@ export class GameEngine implements WorldView {
           this.spawnFloat(rm.door.x, rm.door.y - 32, 'DOOR BREACHED!', '#f43f5e');
           this.onEventFeed?.(`${ownerLabel} door was BREACHED!`, 'danger');
         } else {
+          if (owner && !owner.isPlayer) {
+            rm.sosLastAttackedT = 5.5;
+            if (nextRatio <= 0.42) {
+              rm.sosActiveT = Math.max(rm.sosActiveT ?? 0, 5.0);
+            }
+          }
           this.audio.play('bang', soundIntensity);
           // Strained metallic groan when crossing fracture thresholds or critically damaged
           if ((prevRatio >= 0.5 && nextRatio < 0.5) || (prevRatio >= 0.25 && nextRatio < 0.25) || nextRatio < 0.3) {
@@ -4811,7 +5441,7 @@ export class GameEngine implements WorldView {
       // Never full-heal on evolution: raise max HP (preserving thick_hide) and grant flat +18% heal
       const scaledMaxHp = this.monsterSkillEngine.applyMonsterLevelMaxHp(m, levelMaxHp);
       m.hp = Math.min(scaledMaxHp, m.hp + Math.round(levelMaxHp * Config.MONSTER_EVOLVE_HEAL_PCT));
-      m.dmg = cfg.dmg;
+      m.dmg = Math.max(12, Math.round(cfg.dmg * this.monsterScaling.dmgMult));
       m.speed = cfg.spd;
       this.monsterSkillEngine.onMonsterLevelUp(m.lv + 1);
       this.audio.play('day');
@@ -5513,17 +6143,11 @@ export class GameEngine implements WorldView {
         s.carriedLoot = 0;
       }
 
-      // Anti-Stuck Watchdog
+      // Smooth Anti-Stuck Re-Routing (no instant coordinate warping — corner sliding handles physical clearance)
       if (wantsMove) {
         s.stuckTimer += dt;
-        if (s.stuckTimer >= 0.4) {
+        if (s.stuckTimer >= 0.45) {
           if (Math.hypot(s.x - s.lastCheckX, s.y - s.lastCheckY) < 4) {
-            if (isPointInMansion(s.x, s.y)) {
-              const t = this.nav.toTile(s.x, s.y);
-              const ctr = this.nav.tileCenter(t.c, t.r);
-              s.x += (ctr.x - s.x) * 0.5;
-              s.y += (ctr.y - s.y) * 0.5;
-            }
             if (s.path.length > 0) {
               const dest = s.path[s.path.length - 1];
               s.path = this.nav.findPath(s.x, s.y, dest.x, dest.y, this.rooms, s, false);
@@ -5647,7 +6271,11 @@ export class GameEngine implements WorldView {
             } else if (!s.isSleeping && !this.inOwnRoom(s)) {
               this.tryFireShotgun(s, false);
             }
-          } else if (!s.isSleeping && !this.inOwnRoom(s) && isPointInForest(s.x, s.y)) {
+          } else if (
+            !s.isSleeping &&
+            !this.inOwnRoom(s) &&
+            (isPointInForest(s.x, s.y) || this.findNearestUnclaimedProp(s.x, s.y, 145) !== null)
+          ) {
             this.tryFireStandardCrateShot(s, false);
           }
         } else if (this.manualFireHeld) {
@@ -5735,10 +6363,21 @@ export class GameEngine implements WorldView {
       onEventFeed: this.onEventFeed,
     });
 
-    // 1c. Breakable Wooden & Silver Forest Crates hit flash decay
+    // 1c. Breakable Wooden & Silver Forest Crates + Unclaimed Room Props decay & sparks
     for (let i = 0; i < this.forestCrates.length; i++) {
       const fc = this.forestCrates[i];
       if (fc.hitT > 0) fc.hitT = Math.max(0, fc.hitT - dt);
+    }
+    for (let i = 0; i < this.unclaimedProps.length; i++) {
+      const pr = this.unclaimedProps[i];
+      if (pr.hitT > 0) pr.hitT = Math.max(0, pr.hitT - dt);
+      if (!pr.broken && pr.kind === 'faulty_generator') {
+        pr.sparkT -= dt;
+        if (pr.sparkT <= 0) {
+          pr.sparkT = 0.55 + Math.random() * 0.65;
+          this.spawnParticles(pr.x + (Math.random() - 0.5) * 10, pr.y - 6, '#38bdf8', 2, 42);
+        }
+      }
     }
 
     // 1d. Spilled Geometric Pickups (Cash, immediately-saved Soul Shards, match-carried Emeralds)
@@ -6689,8 +7328,20 @@ export class GameEngine implements WorldView {
 
   private updateRooms(dt: number): void {
     const m = this.monster;
+    const pSurv = this.getPlayerSurvivor();
     const bloodMoonActive = Boolean(this.nightEvent?.id === 'blood_moon' && this.nightEvent.timer > 0);
     const doorRustActive = Boolean(this.nightEvent?.id === 'door_rust' && this.nightEvent.timer > 0);
+
+    const braceWindowNow = Boolean(
+      pSurv &&
+        pSurv.roomId !== null &&
+        this.rooms[pSurv.roomId] &&
+        this.isDoorBraceWindowActive(this.rooms[pSurv.roomId]),
+    );
+    if (braceWindowNow !== this.prevDoorBraceWindow) {
+      this.prevDoorBraceWindow = braceWindowNow;
+      this.forceHudSync = true;
+    }
 
     for (let ri = 0; ri < this.rooms.length; ri++) {
       const rm = this.rooms[ri];
@@ -6701,6 +7352,27 @@ export class GameEngine implements WorldView {
       }
       if ((rm.doorSuppressedT ?? 0) > 0) {
         rm.doorSuppressedT = Math.max(0, (rm.doorSuppressedT ?? 0) - dt);
+      }
+      if ((rm.doorBraceWarnT ?? 0) > 0) {
+        rm.doorBraceWarnT = Math.max(0, (rm.doorBraceWarnT ?? 0) - dt);
+      }
+      if ((rm.doorBraceFlash ?? 0) > 0) {
+        rm.doorBraceFlash = Math.max(0, (rm.doorBraceFlash ?? 0) - dt * 3.8);
+      }
+      if ((rm.tempClosedT ?? 0) > 0) {
+        rm.tempClosedT = Math.max(0, (rm.tempClosedT ?? 0) - dt);
+      }
+      if ((rm.sosActiveT ?? 0) > 0) {
+        rm.sosActiveT = Math.max(0, (rm.sosActiveT ?? 0) - dt);
+      }
+      if ((rm.sosLastAttackedT ?? 0) > 0) {
+        rm.sosLastAttackedT = Math.max(0, (rm.sosLastAttackedT ?? 0) - dt);
+      }
+      if ((rm.sosPlayerShotMonsterT ?? 0) > 0) {
+        rm.sosPlayerShotMonsterT = Math.max(0, (rm.sosPlayerShotMonsterT ?? 0) - dt);
+      }
+      if ((rm.sosRescueCdT ?? 0) > 0) {
+        rm.sosRescueCdT = Math.max(0, (rm.sosRescueCdT ?? 0) - dt);
       }
       if (rm.repairCd > 0) rm.repairCd = Math.max(0, rm.repairCd - dt);
       if (rm.powerCutT > 0) rm.powerCutT = Math.max(0, rm.powerCutT - dt);
@@ -6733,19 +7405,23 @@ export class GameEngine implements WorldView {
         }
       }
 
+      const latchedClosed = rm.ownerId === null && (rm.tempClosedT ?? 0) > 0;
       let nearOwner = false;
-      for (let si = 0; si < this.survivors.length; si++) {
-        const s = this.survivors[si];
-        if (
-          s.alive &&
-          (rm.ownerId === null || rm.ownerId === s.id) &&
-          Math.hypot(s.x - rm.door.x, s.y - rm.door.y) < 42
-        ) {
-          nearOwner = true;
-          break;
+      if (!latchedClosed) {
+        for (let si = 0; si < this.survivors.length; si++) {
+          const s = this.survivors[si];
+          if (
+            s.alive &&
+            (rm.ownerId === null || rm.ownerId === s.id) &&
+            (Math.hypot(s.x - rm.door.x, s.y - rm.door.y) < 46 ||
+              (rm.ownerId === null && rm.unclaimedHideout && this.inRoom(s.x, s.y, rm)))
+          ) {
+            nearOwner = true;
+            break;
+          }
         }
       }
-      const targetOpen = nearOwner ? 1 : 0;
+      const targetOpen = latchedClosed ? 0 : nearOwner ? 1 : 0;
       rm.doorOpenAmt += (targetOpen - rm.doorOpenAmt) * Math.min(1, dt * 12);
 
       let owner: Survivor | null = null;
@@ -6756,6 +7432,42 @@ export class GameEngine implements WorldView {
             owner = sv;
             break;
           }
+        }
+      }
+
+      // AI Bot SOS Rescue Bounty: Player shot the attacking Monster and drove it off their door
+      if (
+        owner &&
+        !owner.isPlayer &&
+        !rm.doorBroken &&
+        !rm.isRuined &&
+        (rm.sosPlayerShotMonsterT ?? 0) > 0 &&
+        (rm.sosRescueCdT ?? 0) <= 0 &&
+        pSurv &&
+        pSurv.alive
+      ) {
+        const doorDist =
+          m && m.hp > 0 ? this.distanceToDoorBox(rm, m.x, m.y) : 999;
+        const monsterDrivenOff =
+          !m ||
+          m.hp <= 0 ||
+          doorDist >= 180 ||
+          Boolean(m.woundedEscapeActive) ||
+          (m.atkTargetType === 'door' && m.atkTargetId !== rm.id && doorDist >= 125);
+        if (monsterDrivenOff) {
+          const bounty = 65;
+          pSurv.cash += bounty;
+          pSurv.carriedLoot += bounty;
+          this.stats.cash += bounty;
+          rm.sosPlayerShotMonsterT = 0;
+          rm.sosActiveT = 0;
+          rm.sosRescueCdT = 14.0;
+          this.audio.play('cash', 1.0);
+          this.spawnParticles(rm.door.x, rm.door.y, '#4ade80', 10, 95);
+          this.spawnFloat(rm.door.x, rm.door.y - 30, 'SAVED!', '#4ade80');
+          this.spawnFloat(pSurv.x, pSurv.y - 34, `RESCUE BOUNTY +$${bounty}!`, '#38bdf8');
+          this.onEventFeed?.(`Drove Monster off ${owner.name}'s door — RESCUE BOUNTY +$${bounty}!`, 'info');
+          this.forceHudSync = true;
         }
       }
       if (!owner) {
@@ -6789,6 +7501,9 @@ export class GameEngine implements WorldView {
 
       for (let slotIdx = 0; slotIdx < rm.slots.length; slotIdx++) {
         const sl = rm.slots[slotIdx];
+        if ((sl.unlockFlash ?? 0) > 0) {
+          sl.unlockFlash = Math.max(0, (sl.unlockFlash ?? 0) - dt * 2.2);
+        }
         const b = sl.building;
         if (!b) continue;
         if (b.recoil > 0) b.recoil = Math.max(0, b.recoil - dt * 8);
@@ -7184,41 +7899,13 @@ export class GameEngine implements WorldView {
         }
       }
 
-      // Night-Time Hunter Aggression: immediately detect ANY survivor outside a locked room (zero allocation loop)
-      let exposedCount = 0;
-      let playerExposed = false;
-      for (let si = 0; si < this.survivors.length; si++) {
-        const s = this.survivors[si];
-        if (s.alive && !this.isSafelyInLockedRoom(s)) {
-          exposedCount++;
-          if (s.isPlayer) playerExposed = true;
-        }
-      }
-      if (exposedCount > 0) {
-        if (!m.hunterChaseActive) {
-          m.hunterChaseActive = true;
-          m.roarT = Math.max(m.roarT, 0.55);
-          const prox = m.isPlayer ? 0.95 : Math.max(0.45, this.getMonsterThreatProximity());
-          this.audio.play('roar', prox);
-          this.shake = Math.max(this.shake, 5.5);
-          this.shockwaves.push({
-            x: m.x,
-            y: m.y,
-            r: 12,
-            maxR: 130,
-            col: '#e11d48',
-            a: 0.9,
-          });
-          this.spawnFloat(m.x, m.y - 36, 'PREY SPOTTED! +35% SPD', '#fb7185');
-          if (playerExposed) {
-            this.onEventFeed?.('MONSTER SPOTTED YOU OUTSIDE — RUN!', 'danger');
-          }
-        }
-      } else {
-        m.hunterChaseActive = false;
+      // Awareness & hunterChaseActive are strictly driven by true directional vision cone (never map-wide omniscience!)
+      if ((m.alertFlashT ?? 0) > 0) {
+        m.alertFlashT = Math.max(0, (m.alertFlashT ?? 0) - dt);
       }
     } else {
       m.hunterChaseActive = false;
+      m.awarenessState = 'PATROL';
       this.bloodhoundTimer = 0;
     }
 
@@ -7356,7 +8043,15 @@ export class GameEngine implements WorldView {
     }
 
     const perfectSpdMult = (m.perfectBuffT ?? 0) > 0 ? PERFECT_DODGE_SPEED_MULT : 1;
-    const spd =
+    // Wounded Escape visible limp: slightly slower with rhythmic limp cadence so bold players can chase it down
+    const woundedLimpMult = m.woundedEscapeActive
+      ? MONSTER_WOUNDED_SPEED_MULT * (0.91 + 0.14 * Math.abs(Math.sin(m.walkPhase * 1.4)))
+      : 1;
+    const isSurging =
+      this.monsterRaceEngine.isPhysicallySurging() ||
+      this.monsterSkillEngine.isPhysicallyDashing();
+    const isBursting = isSurging || m.skills.dash.act > 0 || m.phantomStepT > 0;
+    const rawSpd =
       m.speed *
       sawtoothMult *
       trapStalkerMult *
@@ -7364,18 +8059,22 @@ export class GameEngine implements WorldView {
       bloodMoonMult *
       hunterMult *
       perfectSpdMult *
+      woundedLimpMult *
       this.monsterSkillEngine.getMoveSpeedMultiplier(m.y) *
       this.monsterRaceEngine.getMoveSpeedMultiplier() *
-      (m.skills.frenzy.act > 0 ? 1.25 : 1) *
-      (m.skills.dash.act > 0 ? 2.1 : 1) *
+      (m.skills.frenzy.act > 0 ? 1.22 : 1) *
+      (m.skills.dash.act > 0 ? 1.58 : 1) *
       slowMoveMult *
       windupMoveMult;
+    // Hard velocity ceiling prevents stacked multipliers from ever looking like a teleport
+    const maxAllowedSpd = m.speed * (isBursting ? 2.15 : 1.62);
+    const spd = Math.min(rawSpd, maxAllowedSpd);
     const prevX = m.x;
     const prevY = m.y;
 
     if ((m.dodgeT ?? 0) > 0) {
       m.dodgeT = Math.max(0, (m.dodgeT ?? 0) - dt);
-      const dashStep = MONSTER_DODGE_SPEED * dt;
+      const dashStep = Math.min(16, MONSTER_DODGE_SPEED * dt);
       this.nav.moveWithCollision(
         m,
         (m.dodgeDirX ?? 0) * dashStep,
@@ -7395,33 +8094,40 @@ export class GameEngine implements WorldView {
       }
     } else {
       // Weighted heavy mass inertia for predatory Monster movement
-      const desVx = mag > 0.05 ? (m.vx / Math.max(1, mag)) * spd : 0;
-      const desVy = mag > 0.05 ? (m.vy / Math.max(1, mag)) * spd : 0;
-      const dashBoost = m.skills.dash.act > 0 || m.phantomStepT > 0 ? 20 : 10.5;
+      // When a telegraphed dash/leap is physically traversing this frame, attenuate regular steering so it never double-displaces
+      const surgeSteerScale = isSurging ? 0.22 : 1.0;
+      const desVx = mag > 0.05 ? (m.vx / Math.max(1, mag)) * spd * surgeSteerScale : 0;
+      const desVy = mag > 0.05 ? (m.vy / Math.max(1, mag)) * spd * surgeSteerScale : 0;
+      const dashBoost = m.skills.dash.act > 0 || m.phantomStepT > 0 ? 18 : 10.5;
       const blend = Math.min(1, dt * (mag > 0.05 ? dashBoost : 12.5));
       m.moveVelX = (m.moveVelX ?? 0) + (desVx - (m.moveVelX ?? 0)) * blend;
       m.moveVelY = (m.moveVelY ?? 0) + (desVy - (m.moveVelY ?? 0)) * blend;
       const mvMag = Math.hypot(m.moveVelX, m.moveVelY);
       if (mvMag > 4) {
-        this.nav.moveWithCollision(
-          m,
-          m.moveVelX * dt,
-          m.moveVelY * dt,
-          this.rooms,
-          true,
-        );
+        const maxFrameStep = Math.max(10, maxAllowedSpd * dt * 1.12);
+        let stepX = m.moveVelX * dt;
+        let stepY = m.moveVelY * dt;
+        const stepLen = Math.hypot(stepX, stepY);
+        if (stepLen > maxFrameStep) {
+          const clampScale = maxFrameStep / stepLen;
+          stepX *= clampScale;
+          stepY *= clampScale;
+        }
+        this.nav.moveWithCollision(m, stepX, stepY, this.rooms, true);
         if (
           (m.skills.dash.act > 0 ||
             this.monsterSkillEngine.shadowDashTimer > 0 ||
             this.monsterRaceEngine.hunterLeapTimer > 0 ||
+            this.monsterRaceEngine.emeraldSurgeTimer > 0 ||
             m.phantomStepT > 0 ||
             m.hunterChaseActive) &&
           Math.random() <
             (m.skills.dash.act > 0 ||
             this.monsterSkillEngine.shadowDashTimer > 0 ||
             this.monsterRaceEngine.hunterLeapTimer > 0 ||
+            this.monsterRaceEngine.emeraldSurgeTimer > 0 ||
             m.phantomStepT > 0
-              ? 0.6
+              ? 0.58
               : 0.22)
         ) {
           m.afterimages.push({
@@ -7432,6 +8138,7 @@ export class GameEngine implements WorldView {
               m.skills.dash.act > 0 ||
               this.monsterSkillEngine.shadowDashTimer > 0 ||
               this.monsterRaceEngine.hunterLeapTimer > 0 ||
+              this.monsterRaceEngine.emeraldSurgeTimer > 0 ||
               m.phantomStepT > 0
                 ? 0.65
                 : 0.42,
@@ -7447,7 +8154,7 @@ export class GameEngine implements WorldView {
       this.monsterKnockbackAccum = Math.max(0, this.monsterKnockbackAccum - dt * 32);
     }
 
-    // Anti-Stuck Watchdog for Monster (exact 2-tile door AABB check so doors never bounce Monster back)
+    // Track stuck duration cleanly without any instant coordinate snapping (BotController & moveWithCollision corner-slide resolve blockages physically)
     let nearClosedDoor = false;
     for (let ri = 0; ri < this.rooms.length; ri++) {
       const rm = this.rooms[ri];
@@ -7458,16 +8165,7 @@ export class GameEngine implements WorldView {
     }
     if (mag > 0.1 && !nearClosedDoor && m.atkAnimT <= 0 && m.atkCd <= 0) {
       m.stuckTimer += dt;
-      if (m.stuckTimer >= 0.4) {
-        if (
-          Math.hypot(m.x - m.lastCheckX, m.y - m.lastCheckY) < 4 &&
-          isPointInMansion(m.x, m.y)
-        ) {
-          const t = this.nav.toTile(m.x, m.y);
-          const ctr = this.nav.tileCenter(t.c, t.r);
-          m.x += (ctr.x - m.x) * 0.45;
-          m.y += (ctr.y - m.y) * 0.45;
-        }
+      if (m.stuckTimer >= 0.45) {
         m.lastCheckX = m.x;
         m.lastCheckY = m.y;
         m.stuckTimer = 0;
@@ -7506,19 +8204,45 @@ export class GameEngine implements WorldView {
       }
     } else m.state = 'IDLE';
 
-    // Center summoning circle HP regen + Out-of-Combat Corridor Stalker Recovery (4.5s)
+    // Decay active crimson blood trail decals in-place (zero allocations)
+    for (let bi = 0; bi < this.monsterBloodPool.length; bi++) {
+      const drop = this.monsterBloodPool[bi];
+      if (!drop.active) continue;
+      drop.life -= dt;
+      if (drop.life <= 0) {
+        drop.active = false;
+      }
+    }
+
+    // Wounded Escape Phase: leave glowing crimson blood trail + subtle labored wounded audio cues
+    if (m.woundedEscapeActive || (m.maxHp > 0 && m.hp / m.maxHp <= Config.MONSTER_RETREAT_HP_PCT)) {
+      this.monsterBloodTrailT -= dt;
+      if (this.monsterBloodTrailT <= 0 && (speedNow >= 10 || m.woundedEscapeActive)) {
+        this.monsterBloodTrailT = speedNow >= 10 ? 0.24 : 0.72;
+        this.spawnMonsterBloodDrop(m.x, m.y);
+        this.spawnParticles(m.x + (Math.random() - 0.5) * 10, m.y, '#e11d48', 2, 34);
+      }
+      if (m.woundedEscapeActive) {
+        this.monsterWoundedAudioT -= dt;
+        if (this.monsterWoundedAudioT <= 0) {
+          this.monsterWoundedAudioT = 2.35;
+          const prox = Math.max(0.22, this.getMonsterThreatProximity());
+          if (prox > 0.24) {
+            this.audio.play('monsterWounded', prox);
+          }
+        }
+      }
+    } else {
+      this.monsterBloodTrailT = 0;
+      this.monsterWoundedAudioT = 0;
+    }
+
+    // Modest center summoning circle trickle ONLY (no free corridor regen so player damage feels permanent!)
     const inCenterSanctuary =
       Math.hypot(m.x - Config.CENTER_X, m.y - Config.CENTER_Y) <= Config.CIRCLE_R + 12;
-    if (inCenterSanctuary && m.hp < m.maxHp) {
-      m.hp = Math.min(m.maxHp, m.hp + m.maxHp * 0.065 * dt);
-      if (Math.random() < 0.25) this.spawnParticles(m.x, m.y - 6, '#c084fc', 1, 32);
-    } else if (
-      this.phase === 'NIGHT' &&
-      (m.outOfCombatT ?? 0) >= MONSTER_CORRIDOR_REGEN_DELAY &&
-      m.hp < m.maxHp
-    ) {
-      m.hp = Math.min(m.maxHp, m.hp + m.maxHp * MONSTER_CORRIDOR_REGEN_PCT * dt);
-      if (Math.random() < 0.14) this.spawnParticles(m.x, m.y - 8, '#be123c', 1, 20);
+    if (inCenterSanctuary && m.hp < m.maxHp && (this.phase === 'DAY' || (m.outOfCombatT ?? 0) >= 3.0)) {
+      m.hp = Math.min(m.maxHp, m.hp + m.maxHp * 0.014 * dt);
+      if (Math.random() < 0.16) this.spawnParticles(m.x, m.y - 6, '#c084fc', 1, 26);
     }
 
     this.monsterTryAttack(false);
@@ -7575,6 +8299,32 @@ export class GameEngine implements WorldView {
               ? SHOTGUN_CRATE_BLAST_DMG / Config.SHOTGUN_PELLETS
               : STANDARD_CRATE_HIT_DMG;
           this.applyDamageToForestCrate(hitCrate, crateDmg, p.shooterId);
+          this.projectiles.splice(i, 1);
+          continue;
+        }
+      }
+
+      // 2a-room. Survivor shots colliding with Unclaimed Room Props (Supply Crates & Faulty Generators)
+      if (isSurvivorShot && this.unclaimedProps.length > 0) {
+        let hitProp: UnclaimedRoomProp | null = null;
+        let hitPropDSq = Infinity;
+        for (let pi = 0; pi < this.unclaimedProps.length; pi++) {
+          const pr = this.unclaimedProps[pi];
+          if (pr.broken || pr.hp <= 0) continue;
+          if (segmentIntersectsCircle(p.px, p.py, nextX, nextY, pr.x, pr.y, pr.radius + 5)) {
+            const dSq = (pr.x - p.px) * (pr.x - p.px) + (pr.y - p.py) * (pr.y - p.py);
+            if (dSq < hitPropDSq) {
+              hitPropDSq = dSq;
+              hitProp = pr;
+            }
+          }
+        }
+        if (hitProp) {
+          const propDmg =
+            p.source === 'shotgun'
+              ? SHOTGUN_CRATE_BLAST_DMG / Config.SHOTGUN_PELLETS
+              : STANDARD_CRATE_HIT_DMG;
+          this.applyDamageToUnclaimedProp(hitProp, propDmg, p.shooterId);
           this.projectiles.splice(i, 1);
           continue;
         }

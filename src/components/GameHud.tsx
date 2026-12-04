@@ -567,10 +567,15 @@ export function GameHud({
     surv && surv.roomId !== null && surv.doorCost !== null && !surv.doorBroken && surv.cash >= surv.doorCost,
   );
   const showEmergencyRepair = Boolean(
-    surv && surv.inOwnRoom && !surv.doorBroken && surv.doorHp < surv.doorMaxHp,
+    surv &&
+      surv.inOwnRoom &&
+      !surv.doorBroken &&
+      (surv.doorHp < surv.doorMaxHp || surv.doorBraceWindow),
   );
   const canEmergencyRepair = Boolean(
-    showEmergencyRepair && surv && surv.repairCd <= 0 && !surv.repairActive,
+    showEmergencyRepair &&
+      surv &&
+      (Boolean(surv.doorBraceWindow) || (surv.repairCd <= 0 && !surv.repairActive)),
   );
   const isAutoFire = surv?.autoFire ?? true;
   const hasManualWeapon = Boolean(
@@ -1719,19 +1724,22 @@ export function GameHud({
                 {hud.drawer.items.map((item) => {
                   const isSell = item.tone === 'sell';
                   const isEmerald = item.tone === 'emerald';
+                  const canTap = Boolean(item.command && (item.enabled || item.allowInsufficientTap));
                   return (
                     <button
                       key={item.id}
                       type="button"
                       tabIndex={-1}
                       data-testid={isSell ? 'sell-slot-btn' : `drawer-action-${item.id}`}
-                      disabled={!item.enabled || !item.command}
+                      disabled={!canTap}
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
                         e.preventDefault();
                         if (isDrawerGuarded()) return;
-                        if (item.command && item.enabled) onDispatch(item.command);
+                        if (item.command && (item.enabled || item.allowInsufficientTap)) {
+                          onDispatch(item.command);
+                        }
                         e.currentTarget.blur();
                       }}
                       className={`flex flex-col gap-0.5 text-left px-2.5 py-2 rounded-lg border transition-transform ${
@@ -1739,9 +1747,11 @@ export function GameHud({
                           ? isSell
                             ? 'bg-rose-950/65 border-rose-500/45 text-rose-100 cursor-pointer active:scale-95 hover:border-rose-400'
                             : isEmerald
-                              ? 'bg-[#07221b]/95 border-emerald-400/55 text-emerald-50 cursor-pointer active:scale-95 hover:border-emerald-300'
+                              ? 'bg-[#07221b]/95 border-emerald-400/70 text-emerald-50 cursor-pointer active:scale-95 hover:border-emerald-300 shadow-[0_0_16px_rgba(16,185,129,0.2)]'
                               : 'bg-slate-800/95 border-white/14 text-white cursor-pointer active:scale-95 hover:border-sky-400/50'
-                          : 'bg-slate-900/70 border-white/8 text-slate-400 opacity-50 cursor-not-allowed'
+                          : item.allowInsufficientTap && item.command
+                            ? 'bg-[#0c1d1a]/88 border-amber-400/45 text-slate-200 cursor-pointer active:scale-97 hover:border-amber-300/70'
+                            : 'bg-slate-900/70 border-white/8 text-slate-400 opacity-50 cursor-not-allowed'
                       }`}
                     >
                       <span className="text-[11.5px] font-extrabold leading-tight">{item.title}</span>
@@ -1750,7 +1760,11 @@ export function GameHud({
                       </span>
                       <span
                         className={`text-[10.5px] font-extrabold font-mono-num mt-0.5 ${
-                          isSell ? 'text-amber-300' : 'text-emerald-400'
+                          isSell
+                            ? 'text-amber-300'
+                            : !item.enabled && item.allowInsufficientTap
+                              ? 'text-amber-300'
+                              : 'text-emerald-400'
                         }`}
                       >
                         {item.costLabel}
@@ -2078,23 +2092,35 @@ export function GameHud({
                   e.currentTarget.blur();
                 }}
                 className={`pointer-events-auto flex flex-col items-center justify-center gap-0.5 py-2 px-1 rounded-xl border transition-transform ${
-                  surv.repairActive
-                    ? 'bg-emerald-950/95 border-emerald-400 text-emerald-200 shadow-[0_0_16px_rgba(74,222,128,0.45)]'
-                    : canEmergencyRepair
-                      ? 'bg-[#08261a]/95 border-emerald-400 text-emerald-100 shadow-[0_0_14px_rgba(74,222,128,0.4)] cursor-pointer active:scale-95'
-                      : 'bg-[#090d16]/92 border-white/12 text-slate-400 opacity-65 cursor-not-allowed'
+                  surv.doorBraceWindow
+                    ? 'bg-sky-950/95 border-amber-300 ring-2 ring-sky-400/90 text-amber-100 shadow-[0_0_20px_rgba(56,189,248,0.75)] animate-pulse cursor-pointer active:scale-95'
+                    : surv.repairActive
+                      ? 'bg-emerald-950/95 border-emerald-400 text-emerald-200 shadow-[0_0_16px_rgba(74,222,128,0.45)]'
+                      : canEmergencyRepair
+                        ? 'bg-[#08261a]/95 border-emerald-400 text-emerald-100 shadow-[0_0_14px_rgba(74,222,128,0.4)] cursor-pointer active:scale-95'
+                        : 'bg-[#090d16]/92 border-white/12 text-slate-400 opacity-65 cursor-not-allowed'
                 }`}
               >
-                <WrenchIcon className="w-4 h-4 text-emerald-400" />
+                <WrenchIcon
+                  className={`w-4 h-4 ${
+                    surv.doorBraceWindow ? 'text-amber-300' : 'text-emerald-400'
+                  }`}
+                />
                 <span className="text-[9px] font-extrabold tracking-wide whitespace-nowrap">
-                  REPAIR
+                  {surv.doorBraceWindow ? 'BRACE!' : 'REPAIR'}
                 </span>
-                <span className="text-[9px] font-bold font-mono-num text-emerald-300 whitespace-nowrap">
-                  {surv.repairActive
-                    ? '+30%'
-                    : surv.repairCd > 0
-                      ? `${surv.repairCd}s`
-                      : 'FREE'}
+                <span
+                  className={`text-[9px] font-bold font-mono-num whitespace-nowrap ${
+                    surv.doorBraceWindow ? 'text-sky-300' : 'text-emerald-300'
+                  }`}
+                >
+                  {surv.doorBraceWindow
+                    ? 'PARRY'
+                    : surv.repairActive
+                      ? '+30%'
+                      : surv.repairCd > 0
+                        ? `${surv.repairCd}s`
+                        : 'FREE'}
                 </span>
               </button>
             )}

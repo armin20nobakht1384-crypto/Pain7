@@ -132,8 +132,10 @@ export const DEFAULT_HELL_ZONE_CONFIG: HellZoneConfig = {
 
 export const HELL_ZONE_SURVIVOR_LAVA_DPS_PCT = 0.1; // 10% max HP/sec continuous burn
 export const HELL_ZONE_SURVIVOR_SPEED_MULT = 0.75; // -25% movement speed
-export const HELL_ZONE_MONSTER_REGEN_PCT = 0.06; // 6% max HP/sec out-of-combat regen
+export const HELL_ZONE_MONSTER_REGEN_PCT = 0.028; // Visibly gradual 2.8% max HP/sec recovery (no instant refill)
 export const HELL_ZONE_OUT_OF_COMBAT_SEC = 3.0;
+export const HELL_ZONE_MAX_HEAL_PER_VISIT_PCT = 0.36; // Max 36% max HP recovered per Hell Zone retreat
+export const HELL_ZONE_HEAL_COOLDOWN_SEC = 32.0; // Mandatory cooldown before Monster can dip back to heal again
 
 export const HELL_DEMON_COUNT = 4; // 3-4 active demons
 export const HELL_DEMON_RESPAWN_SEC = 30.0; // Respawn every 30s
@@ -220,6 +222,10 @@ export class HellZoneSystem {
   collectedBloodCrystals = 0;
   demonsKilled = 0;
   isMonsterRegening = false;
+  /** Remaining cooldown (sec) before Monster can heal inside Hell Zone again */
+  monsterHealCooldownT = 0;
+  /** Fraction of max HP healed during the current Hell Zone visit (capped at HELL_ZONE_MAX_HEAL_PER_VISIT_PCT) */
+  monsterVisitHealedPct = 0;
 
   private readonly _demons: HellDemon[];
   private readonly _bloodCrystals: BloodCrystalPickup[];
@@ -227,6 +233,7 @@ export class HellZoneSystem {
   private readonly _survivorBurnVfxTimers = new Float32Array(SURVIVOR_TIMER_CAP);
   private monsterCombatTimer = 0;
   private monsterRegenVfxTimer = 0;
+  private monsterWasInHell = false;
   private rng: () => number;
 
   // Optional cached tile texture pattern (lazy-initialized once when tileTexturePath is set)
@@ -316,8 +323,11 @@ export class HellZoneSystem {
     this.collectedBloodCrystals = 0;
     this.demonsKilled = 0;
     this.isMonsterRegening = false;
+    this.monsterHealCooldownT = 0;
+    this.monsterVisitHealedPct = 0;
     this.monsterCombatTimer = 0;
     this.monsterRegenVfxTimer = 0;
+    this.monsterWasInHell = false;
     this._survivorBurnVfxTimers.fill(0);
 
     const hp = this.computeDemonMaxHp(monsterBaseDmg);
@@ -362,6 +372,14 @@ export class HellZoneSystem {
       y <= this.bounds.maxY &&
       x >= this.bounds.minX &&
       x <= this.bounds.maxX
+    );
+  }
+
+  /** Returns true when Monster is eligible to use the Hell Zone for a gradual heal session. */
+  canMonsterHealInHellZone(): boolean {
+    return (
+      this.monsterHealCooldownT <= 0 &&
+      this.monsterVisitHealedPct < HELL_ZONE_MAX_HEAL_PER_VISIT_PCT - 0.005
     );
   }
 
@@ -611,8 +629,14 @@ export class HellZoneSystem {
       }
     }
 
-    // 3. Monster bounds clamp, combat timer & passive out-of-combat regen (6% max HP/sec)
+    // 3. Monster bounds clamp, combat timer & Hell Zone heal cooldown tick
     const monsterAlive = Boolean(monster && monster.hp > 0);
+    if (this.monsterHealCooldownT > 0) {
+      this.monsterHealCooldownT = Math.max(0, this.monsterHealCooldownT - dt);
+      if (this.monsterHealCooldownT <= 0) {
+        this.monsterVisitHealedPct = 0;
+      }
+    }
     if (monster && monsterAlive) {
       this.clampActor(monster);
       if (monster.hitT > 0 || monster.atkAnimT > 0) {
@@ -861,18 +885,64 @@ export class HellZoneSystem {
       }
     }
 
-    // Apply Monster passive regen after combat checks so a Demon counter-hit immediately pauses regen
-    if (monster && monsterInHell && monster.hp > 0 && this.monsterCombatTimer <= 0 && monster.hp < monster.maxHp) {
+    // Apply visibly gradual Hell Zone recovery with per-visit cap & mandatory cooldown.
+    // Leaving the Hell Zone after healing >= 5% max HP also triggers the cooldown so Monster cannot yo-yo dip!
+    if (this.monsterWasInHell && !monsterInHell && this.monsterVisitHealedPct >= 0.05 && this.monsterHealCooldownT <= 0) {
+      this.monsterHealCooldownT = HELL_ZONE_HEAL_COOLDOWN_SEC;
+      this.monsterVisitHealedPct = 0;
+    }
+    this.monsterWasInHell = monsterInHell;
+
+    const canHealNow =
+      Boolean(monster) &&
+      monsterInHell &&
+      (monster?.hp ?? 0) > 0 &&
+      (monster?.hp ?? 0) < (monster?.maxHp ?? 0) &&
+      this.monsterCombatTimer <= 0 &&
+      this.monsterHealCooldownT <= 0 &&
+      this.monsterVisitHealedPct < HELL_ZONE_MAX_HEAL_PER_VISIT_PCT;
+
+    if (canHealNow && monster) {
       this.isMonsterRegening = true;
-      monster.hp = Math.min(monster.maxHp, monster.hp + monster.maxHp * HELL_ZONE_MONSTER_REGEN_PCT * dt);
+      const remainingCapPct = Math.max(0, HELL_ZONE_MAX_HEAL_PER_VISIT_PCT - this.monsterVisitHealedPct);
+      const stepPct = Math.min(remainingCapPct, HELL_ZONE_MONSTER_REGEN_PCT * dt);
+      const healAmt = monster.maxHp * stepPct;
+      const prevHp = monster.hp;
+      monster.hp = Math.min(monster.maxHp, monster.hp + healAmt);
+      const actualPct = monster.maxHp > 0 ? (monster.hp - prevHp) / monster.maxHp : 0;
+      this.monsterVisitHealedPct += actualPct;
+
       this.monsterRegenVfxTimer -= dt;
       if (this.monsterRegenVfxTimer <= 0) {
-        this.monsterRegenVfxTimer = 0.45;
-        callbacks.spawnParticles(monster.x, monster.y - 4, '#f43f5e', 2, 34);
+        this.monsterRegenVfxTimer = 0.65;
+        callbacks.spawnParticles(monster.x, monster.y - 6, '#f43f5e', 3, 32);
+        if (actualPct > 0) {
+          callbacks.spawnFloat(
+            monster.x,
+            monster.y - 30,
+            `+${Math.max(1, Math.round(monster.maxHp * HELL_ZONE_MONSTER_REGEN_PCT * 0.65))} HP`,
+            '#fda4af',
+          );
+        }
+      }
+
+      // Lock out repeated dipping once the per-visit cap or full HP is reached
+      if (
+        this.monsterVisitHealedPct >= HELL_ZONE_MAX_HEAL_PER_VISIT_PCT - 0.002 ||
+        monster.hp >= monster.maxHp - 0.5
+      ) {
+        this.monsterHealCooldownT = HELL_ZONE_HEAL_COOLDOWN_SEC;
+        this.isMonsterRegening = false;
+        callbacks.spawnFloat(monster.x, monster.y - 40, 'HELL HEAL ON CD', '#fbbf24');
       }
     } else {
       this.isMonsterRegening = false;
       this.monsterRegenVfxTimer = 0;
+    }
+
+    if (monster) {
+      monster.hellHealCooldownT = this.monsterHealCooldownT;
+      monster.hellHealingActive = this.isMonsterRegening;
     }
 
     // 5. Update Blood Crystal pickups (scatter damping & Monster loot collection)

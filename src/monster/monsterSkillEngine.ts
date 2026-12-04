@@ -71,7 +71,10 @@ export interface MonsterSkillEngineCallbacks {
   spawnParticles: (x: number, y: number, col: string, count: number, speed: number) => void;
   spawnFloat: (x: number, y: number, text: string, col: string) => void;
   addShockwave: (x: number, y: number, maxR: number, col: string) => void;
-  playSound: (sound: 'bang' | 'breach' | 'roar' | 'cash' | 'click', intensity?: number) => void;
+  playSound: (
+    sound: 'bang' | 'breach' | 'roar' | 'cash' | 'click' | 'clawWindup',
+    intensity?: number,
+  ) => void;
   addShake: (amount: number) => void;
   onEventFeed?: (text: string, tone: 'danger' | 'warn' | 'info') => void;
   onBanner?: (text: string, tone: 'prep' | 'night' | 'day' | '') => void;
@@ -148,6 +151,11 @@ export class MonsterSkillEngine {
   mapBlackoutTimer = 0;
   /** Remaining duration of active `shadow_dash` burst. */
   shadowDashTimer = 0;
+  /** Brief readable windup telegraph before `shadow_dash` launches. */
+  shadowDashWindup = 0;
+  private shadowDashDirX = 1;
+  private shadowDashDirY = 0;
+  private shadowDashSpeed = 0;
   /** Remaining duration of active `blood_frenzy` rampage. */
   bloodFrenzyTimer = 0;
 
@@ -231,6 +239,10 @@ export class MonsterSkillEngine {
     this.bloodCrystalHealCd = 0;
     this.mapBlackoutTimer = 0;
     this.shadowDashTimer = 0;
+    this.shadowDashWindup = 0;
+    this.shadowDashDirX = 1;
+    this.shadowDashDirY = 0;
+    this.shadowDashSpeed = 0;
     this.bloodFrenzyTimer = 0;
     this.thickHideApplied = false;
     this.matchXpAwarded = false;
@@ -284,16 +296,26 @@ export class MonsterSkillEngine {
     return 1 + pct / 100;
   }
 
-  /** `forest_stalker` (+15% outdoor speed) & `shadow_dash` (2.4x burst speed). */
+  /** True while `shadow_dash` is actively traversing physically across the map. */
+  isPhysicallyDashing(): boolean {
+    return this.shadowDashTimer > 0 && this.shadowDashWindup <= 0;
+  }
+
+  /** True while `shadow_dash` is telegraphing its launch coil. */
+  isTelegraphingDash(): boolean {
+    return this.shadowDashWindup > 0;
+  }
+
+  /** `forest_stalker` (+15% outdoor speed) & smooth `shadow_dash` assist. */
   getMoveSpeedMultiplier(monsterY: number): number {
+    if (this.shadowDashWindup > 0) return 0.35;
     let mult = 1;
     if (monsterY < 0 && this.hasSkill('forest_stalker')) {
       const pct = Number(MONSTER_SKILLS.forest_stalker.params.outdoorSpeedBonusPct) || 0;
       mult *= 1 + pct / 100;
     }
-    if (this.shadowDashTimer > 0) {
-      const burst = Number(MONSTER_SKILLS.shadow_dash.params.burstSpeedMult) || 2.4;
-      mult *= burst;
+    if (this.shadowDashTimer > 0 && this.shadowDashWindup <= 0) {
+      mult *= 1.22;
     }
     return mult;
   }
@@ -395,24 +417,25 @@ export class MonsterSkillEngine {
     }
 
     if (skillId === 'shadow_dash') {
-      const dur = Number(def.params.durationSec) || 0.28;
       const dashDist = Number(def.params.dashDistancePx) || 145;
+      const travelDur = Math.max(0.32, Number(def.params.durationSec) || 0.34);
       this.cooldowns.shadow_dash = def.cooldownSec;
-      this.shadowDashTimer = dur;
 
       const mag = Math.hypot(monster.vx, monster.vy);
       const dirX = mag > 0.05 ? monster.vx / mag : monster.facing;
       const dirY = mag > 0.05 ? monster.vy / mag : 0;
-      // Immediate dark surge step (~60% of dash distance, remaining distance covered by burstSpeedMult)
-      callbacks.moveMonsterWithCollision(dirX * dashDist * 0.6, dirY * dashDist * 0.6);
-      monster.afterimages.push({
-        x: monster.x,
-        y: monster.y,
-        facing: monster.facing,
-        a: 0.72,
-      });
-      callbacks.playSound('click', 0.9);
-      callbacks.spawnParticles(monster.x, monster.y, '#c084fc', 10, 110);
+
+      // Crisp 0.14s windup telegraph -> smooth collision-traversed dash (zero single-frame jump!)
+      this.shadowDashWindup = 0.14;
+      this.shadowDashTimer = travelDur;
+      this.shadowDashDirX = dirX;
+      this.shadowDashDirY = dirY;
+      this.shadowDashSpeed = Math.min(350, dashDist / travelDur);
+      if (Math.abs(dirX) > 0.1) monster.facing = dirX > 0 ? 1 : -1;
+
+      callbacks.playSound('clawWindup', 0.8);
+      callbacks.addShockwave(monster.x, monster.y, 70, '#c084fc');
+      callbacks.spawnParticles(monster.x, monster.y, '#c084fc', 10, 105);
       callbacks.spawnFloat(monster.x, monster.y - 34, 'SHADOW DASH!', '#c084fc');
       return { ok: true, skillId, cooldownSec: def.cooldownSec };
     }
@@ -927,8 +950,29 @@ export class MonsterSkillEngine {
       this.bloodCrystalHealCd = Math.max(0, this.bloodCrystalHealCd - dt);
     }
 
-    if (this.shadowDashTimer > 0) {
+    if (this.shadowDashWindup > 0) {
+      this.shadowDashWindup = Math.max(0, this.shadowDashWindup - dt);
+      if (this.shadowDashWindup <= 0 && monster && monster.hp > 0) {
+        callbacks.playSound('click', 0.85);
+      }
+    } else if (this.shadowDashTimer > 0) {
+      const stepDt = Math.min(dt, this.shadowDashTimer);
       this.shadowDashTimer = Math.max(0, this.shadowDashTimer - dt);
+      if (monster && monster.hp > 0 && monster.stunT <= 0) {
+        const step = this.shadowDashSpeed * stepDt;
+        callbacks.moveMonsterWithCollision(
+          this.shadowDashDirX * step,
+          this.shadowDashDirY * step,
+        );
+        if (monster.afterimages.length < 7) {
+          monster.afterimages.push({
+            x: monster.x,
+            y: monster.y,
+            facing: monster.facing,
+            a: 0.72,
+          });
+        }
+      }
     }
     if (this.bloodFrenzyTimer > 0) {
       this.bloodFrenzyTimer = Math.max(0, this.bloodFrenzyTimer - dt);

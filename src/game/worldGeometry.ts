@@ -137,15 +137,87 @@ export function getNearestForestGate(x: number, y: number): ForestGateDef {
 }
 
 /**
+ * Estimates true navigable travel distance between two points in the 3-sided Cursed Forest,
+ * accounting for Mansion corner detours when crossing between West, North, and East wings.
+ */
+export function estimateForestTravelDist(ax: number, ay: number, bx: number, by: number): number {
+  const wa = getForestWing(ax, ay);
+  const wb = getForestWing(bx, by);
+  if (!wa || !wb || wa === wb) {
+    return Math.hypot(bx - ax, by - ay);
+  }
+  const nwX = -110;
+  const nwY = -95;
+  const neX = Config.WORLD_W + 110;
+  const neY = -95;
+  if ((wa === 'west' && wb === 'north') || (wa === 'north' && wb === 'west')) {
+    return Math.hypot(nwX - ax, nwY - ay) + Math.hypot(bx - nwX, by - nwY);
+  }
+  if ((wa === 'east' && wb === 'north') || (wa === 'north' && wb === 'east')) {
+    return Math.hypot(neX - ax, neY - ay) + Math.hypot(bx - neX, by - neY);
+  }
+  if (wa === 'west' && wb === 'east') {
+    return (
+      Math.hypot(nwX - ax, nwY - ay) +
+      Math.hypot(neX - nwX, neY - nwY) +
+      Math.hypot(bx - neX, by - neY)
+    );
+  }
+  return (
+    Math.hypot(neX - ax, neY - ay) +
+    Math.hypot(nwX - neX, nwY - neY) +
+    Math.hypot(bx - nwX, by - nwY)
+  );
+}
+
+/**
  * Picks the optimal Forest Gate for transitioning between a start point (sx, sy)
  * and target point (tx, ty) where one is inside the Mansion and one is in the 3-sided Forest.
+ * Optionally penalizes gates close to a pursuing threat so fleeing bots pick safe escape routes.
  */
-export function pickBestTransitionGate(sx: number, sy: number, tx: number, ty: number): ForestGateDef {
+export function pickBestTransitionGate(
+  sx: number,
+  sy: number,
+  tx: number,
+  ty: number,
+  avoidThreat?: { x: number; y: number; weight?: number },
+): ForestGateDef {
+  const startInForest = isPointInForest(sx, sy);
+  const goalInForest = isPointInForest(tx, ty);
   let best = FOREST_GATES[0];
   let bestScore = Number.POSITIVE_INFINITY;
   for (let i = 0; i < FOREST_GATES.length; i++) {
     const g = FOREST_GATES[i];
-    const score = Math.hypot(g.x - sx, g.y - sy) + Math.hypot(tx - g.x, ty - g.y);
+    const leg1 = startInForest
+      ? estimateForestTravelDist(sx, sy, g.outsideX, g.outsideY)
+      : Math.hypot(g.insideX - sx, g.insideY - sy);
+    const leg2 = goalInForest
+      ? estimateForestTravelDist(g.outsideX, g.outsideY, tx, ty)
+      : Math.hypot(tx - g.insideX, ty - g.insideY);
+    let score = leg1 + leg2;
+    if (avoidThreat) {
+      const threatDistToGate = Math.hypot(g.x - avoidThreat.x, g.y - avoidThreat.y);
+      const weight = avoidThreat.weight ?? 420;
+      if (threatDistToGate < 260) {
+        score += ((260 - threatDistToGate) / 260) * weight;
+      }
+      // Also penalize if threat lies directly between start and gate outside threshold
+      const segDx = g.outsideX - sx;
+      const segDy = g.outsideY - sy;
+      const segLenSq = segDx * segDx + segDy * segDy;
+      if (segLenSq > 400) {
+        const t = Math.max(
+          0,
+          Math.min(1, ((avoidThreat.x - sx) * segDx + (avoidThreat.y - sy) * segDy) / segLenSq),
+        );
+        const px = sx + segDx * t;
+        const py = sy + segDy * t;
+        const perpDist = Math.hypot(avoidThreat.x - px, avoidThreat.y - py);
+        if (perpDist < 120) {
+          score += ((120 - perpDist) / 120) * (weight * 0.85);
+        }
+      }
+    }
     if (score < bestScore) {
       bestScore = score;
       best = g;

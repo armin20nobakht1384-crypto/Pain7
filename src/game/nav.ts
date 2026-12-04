@@ -120,6 +120,9 @@ export class GridNav {
       for (const rm of rooms) {
         if (c === rm.doorCol && (r === rm.doorRows[0] || r === rm.doorRows[1])) {
           if (rm.doorBroken) return false;
+          if (rm.ownerId === null && rm.doorOpenAmt > 0.55 && !(rm.tempClosedT && rm.tempClosedT > 0)) {
+            return false;
+          }
           if (isMonster) return true;
           if (rm.ownerId === null || rm.ownerId === actor.id) return false;
           return true;
@@ -176,7 +179,49 @@ export class GridNav {
     rooms: readonly Room[],
     actor: Pick<CollidableActor, 'id'>,
     isMonster: boolean,
+    avoidThreat?: { x: number; y: number; weight?: number },
   ): Vec2[] {
+    const startInHell = sy >= Config.WORLD_H;
+    const goalInHell = ty >= Config.WORLD_H;
+    const HELL_GATE_X = 360;
+    const HELL_GATE_IN_Y = Config.WORLD_H - 26;
+    const HELL_GATE_OUT_Y = Config.WORLD_H + 26;
+
+    // 0. Both inside the bottom Hell Zone
+    if (startInHell && goalInHell) {
+      return [{ x: tx, y: ty }];
+    }
+
+    // 0b. Leaving bottom Hell Zone back into Mansion (or Forest) via South Gate
+    if (startInHell && !goalInHell) {
+      const rest = this.findPath(
+        HELL_GATE_X,
+        HELL_GATE_IN_Y,
+        tx,
+        ty,
+        rooms,
+        actor,
+        isMonster,
+        avoidThreat,
+      );
+      return [{ x: HELL_GATE_X, y: HELL_GATE_OUT_Y }, { x: HELL_GATE_X, y: HELL_GATE_IN_Y }, ...rest];
+    }
+
+    // 0c. Heading from Mansion (or Forest) down into bottom Hell Zone via South Gate
+    if (!startInHell && goalInHell) {
+      const toGate = this.findPath(
+        sx,
+        sy,
+        HELL_GATE_X,
+        HELL_GATE_IN_Y,
+        rooms,
+        actor,
+        isMonster,
+        avoidThreat,
+      );
+      return [...toGate, { x: HELL_GATE_X, y: HELL_GATE_OUT_Y }, { x: tx, y: ty }];
+    }
+
     const startInForest = isPointInForest(sx, sy);
     const goalInForest = isPointInForest(tx, ty);
 
@@ -187,7 +232,7 @@ export class GridNav {
 
     // 2. Returning from 3-sided Forest into the Mansion via best Forest Gate
     if (startInForest && !goalInForest) {
-      const gate = pickBestTransitionGate(sx, sy, tx, ty);
+      const gate = pickBestTransitionGate(sx, sy, tx, ty, avoidThreat);
       const approach = this.buildForestToForestPath(sx, sy, gate.outsideX, gate.outsideY);
       const innerPath = this.findMansionPath(
         gate.insideX,
@@ -203,7 +248,7 @@ export class GridNav {
 
     // 3. Heading from Mansion out into any wing of the 3-sided Forest via best Forest Gate
     if (!startInForest && goalInForest) {
-      const gate = pickBestTransitionGate(sx, sy, tx, ty);
+      const gate = pickBestTransitionGate(sx, sy, tx, ty, avoidThreat);
       const toGate = this.findMansionPath(
         sx,
         sy,
@@ -331,6 +376,127 @@ export class GridNav {
     return path;
   }
 
+  /**
+   * Zero-allocation local obstacle-avoidance steering for the 3-sided Cursed Forest.
+   * Blends smooth tangential tree-skirt steering around nearby trunks in the forward cone
+   * so both Survivor bots and Monster glide around trees instead of colliding head-on.
+   */
+  computeTreeAvoidanceSteer(
+    x: number,
+    y: number,
+    radius: number,
+    dirX: number,
+    dirY: number,
+    out: Vec2,
+  ): void {
+    const mag = Math.hypot(dirX, dirY);
+    if (mag < 0.001) {
+      out.x = 0;
+      out.y = 0;
+      return;
+    }
+    const nx = dirX / mag;
+    const ny = dirY / mag;
+    let avoidX = 0;
+    let avoidY = 0;
+
+    if (y < 60 || x < 60 || x > Config.WORLD_W - 60) {
+      const lookAhead = 64;
+      for (let i = 0; i < this.woodsTrees.length; i++) {
+        const tree = this.woodsTrees[i];
+        const toTx = tree.x - x;
+        const toTy = tree.y - y;
+        const clearR = radius + tree.r + 16;
+        const maxRange = lookAhead + clearR;
+        const distSq = toTx * toTx + toTy * toTy;
+        if (distSq > maxRange * maxRange || distSq < 0.001) continue;
+
+        const dist = Math.sqrt(distSq);
+        const along = toTx * nx + toTy * ny;
+        // Only steer around trees ahead or grazing our flank
+        if (along < -tree.r * 0.5 || along > lookAhead + tree.r) continue;
+
+        const cross = toTx * ny - toTy * nx; // signed perpendicular offset
+        const perpAbs = Math.abs(cross);
+        if (perpAbs >= clearR) continue;
+
+        const urgency = (1 - Math.max(0, dist - clearR) / lookAhead) * (1 - perpAbs / clearR);
+        // Push away from the trunk center AND tangentially around the clearer side
+        const sideSign = cross >= 0 ? -1 : 1; // if tree is to the right (+cross), steer left (-ny, +nx)
+        const tanX = -ny * sideSign;
+        const tanY = nx * sideSign;
+        const pushX = -toTx / dist;
+        const pushY = -toTy / dist;
+        const w = Math.min(1.6, urgency * 1.45);
+        avoidX += (tanX * 0.78 + pushX * 0.22) * w;
+        avoidY += (tanY * 0.78 + pushY * 0.22) * w;
+      }
+    }
+
+    const bx = nx + avoidX;
+    const by = ny + avoidY;
+    const bMag = Math.hypot(bx, by);
+    if (bMag > 0.001) {
+      out.x = bx / bMag;
+      out.y = by / bMag;
+    } else {
+      out.x = nx;
+      out.y = ny;
+    }
+  }
+
+  /**
+   * Probes whether a small candidate position is completely unobstructed by tiles or trees.
+   */
+  private isPosClear(
+    x: number,
+    y: number,
+    r: number,
+    rooms: readonly Room[],
+    ent: CollidableActor,
+    isMonster: boolean,
+  ): boolean {
+    const t = this.tile;
+    if (x + r > 0 && x - r < Config.WORLD_W && y + r > 0 && y - r < Config.WORLD_H) {
+      const minC = Math.max(0, Math.floor((x - r) / t));
+      const maxC = Math.min(this.cols - 1, Math.floor((x + r) / t));
+      const minR = Math.max(0, Math.floor((y - r) / t));
+      const maxR = Math.min(this.rows - 1, Math.floor((y + r) / t));
+      for (let row = minR; row <= maxR; row++) {
+        for (let col = minC; col <= maxC; col++) {
+          if (!this.isTileBlocked(col, row, rooms, ent, isMonster)) continue;
+          const bx = col * t;
+          const by = row * t;
+          const cx = Math.max(bx, Math.min(x, bx + t));
+          const cy = Math.max(by, Math.min(y, by + t));
+          const dx = x - cx;
+          const dy = y - cy;
+          if (dx * dx + dy * dy < (r - 0.5) * (r - 0.5)) return false;
+        }
+      }
+    }
+    if (y < 40 || x < 40 || x > Config.WORLD_W - 40) {
+      if (
+        x < Config.WOODS_MIN_X + r ||
+        x > Config.WOODS_MAX_X - r ||
+        y < Config.WOODS_MIN_Y + r
+      ) {
+        return false;
+      }
+      if ((x < 0 || x > Config.WORLD_W) && y > Config.WOODS_FLANK_MAX_Y - r) {
+        return false;
+      }
+      for (let i = 0; i < this.woodsTrees.length; i++) {
+        const tree = this.woodsTrees[i];
+        const dx = x - tree.x;
+        const dy = y - tree.y;
+        const minD = r + tree.r - 0.5;
+        if (dx * dx + dy * dy < minD * minD) return false;
+      }
+    }
+    return true;
+  }
+
   moveWithCollision(
     ent: CollidableActor,
     dx: number,
@@ -340,14 +506,86 @@ export class GridNav {
   ): void {
     const dist = Math.hypot(dx, dy);
     if (dist < 0.0001) return;
-    const steps = Math.max(1, Math.ceil(dist / 8));
+    const nx = dx / dist;
+    const ny = dy / dist;
+    const steps = Math.max(1, Math.ceil(dist / 6));
     const sx = dx / steps;
     const sy = dy / steps;
+    const stepDist = dist / steps;
+    const perpX = -ny;
+    const perpY = nx;
 
     for (let s = 0; s < steps; s++) {
+      const prevX = ent.x;
+      const prevY = ent.y;
       ent.x += sx;
       ent.y += sy;
       this.resolveTileCollisions(ent, rooms, isMonster);
+
+      // Smooth wall-corner & tree-trunk tangential corner-sliding when direct movement snags
+      const movedX = ent.x - prevX;
+      const movedY = ent.y - prevY;
+      const forwardProgress = movedX * nx + movedY * ny;
+      const lateralMove = Math.abs(movedX * perpX + movedY * perpY);
+
+      if (forwardProgress < stepDist * 0.45 && lateralMove < stepDist * 0.35) {
+        // Probe left & right corner-assist offsets (tight wall corners first, then wider tree-trunk skirt)
+        const probeAhead = Math.min(18, ent.radius + 4);
+        const probeSide = Math.min(22, ent.radius + 6);
+        let leftClear = this.isPosClear(
+          prevX + nx * probeAhead + perpX * probeSide,
+          prevY + ny * probeAhead + perpY * probeSide,
+          ent.radius,
+          rooms,
+          ent,
+          isMonster,
+        );
+        let rightClear = this.isPosClear(
+          prevX + nx * probeAhead - perpX * probeSide,
+          prevY + ny * probeAhead - perpY * probeSide,
+          ent.radius,
+          rooms,
+          ent,
+          isMonster,
+        );
+
+        // If blocked dead-center on a wide tree trunk or pillar, probe wider tangential skirt & lateral clearance
+        if (!leftClear && !rightClear) {
+          const wideSide = ent.radius + 26;
+          leftClear = this.isPosClear(
+            prevX + nx * 6 + perpX * wideSide,
+            prevY + ny * 6 + perpY * wideSide,
+            ent.radius,
+            rooms,
+            ent,
+            isMonster,
+          );
+          rightClear = this.isPosClear(
+            prevX + nx * 6 - perpX * wideSide,
+            prevY + ny * 6 - perpY * wideSide,
+            ent.radius,
+            rooms,
+            ent,
+            isMonster,
+          );
+        }
+
+        let slideSign = 0;
+        if (leftClear && !rightClear) slideSign = 1;
+        else if (rightClear && !leftClear) slideSign = -1;
+        else if (leftClear && rightClear) {
+          // Tie-break deterministically so an entity hitting dead-center glides smoothly around one side without jittering
+          const latSigned = movedX * perpX + movedY * perpY;
+          slideSign = Math.abs(latSigned) > 0.01 ? (latSigned > 0 ? 1 : -1) : 1;
+        }
+
+        if (slideSign !== 0) {
+          const slideAmt = stepDist * 0.78;
+          ent.x += perpX * slideSign * slideAmt;
+          ent.y += perpY * slideSign * slideAmt;
+          this.resolveTileCollisions(ent, rooms, isMonster);
+        }
+      }
     }
   }
 
@@ -434,5 +672,98 @@ export class GridNav {
         }
       }
     }
+  }
+
+  /**
+   * Returns true if a single world point is opaque to Monster sight:
+   * solid Mansion walls (tile 1), intact closed room doors (tile 3), or Forest tree trunks.
+   * Strictly zero allocations.
+   */
+  isVisionPointBlocked(px: number, py: number, rooms: readonly Room[]): boolean {
+    if (px >= 0 && px < Config.WORLD_W && py >= 0 && py < Config.WORLD_H) {
+      const c = Math.floor(px / this.tile);
+      const r = Math.floor(py / this.tile);
+      if (r >= 0 && r < this.rows && c >= 0 && c < this.cols) {
+        const val = this.map[r][c];
+        if (val === 1) return true;
+        if (val === 3) {
+          for (let i = 0; i < rooms.length; i++) {
+            const rm = rooms[i];
+            if (c === rm.doorCol && (r === rm.doorRows[0] || r === rm.doorRows[1])) {
+              if (rm.doorBroken) return false;
+              if (rm.ownerId === null && rm.doorOpenAmt > 0.55 && !(rm.tempClosedT && rm.tempClosedT > 0)) {
+                return false;
+              }
+              return true;
+            }
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // Forest tree trunks occlude line-of-sight cleanly
+    if (py < 24 || px < 24 || px > Config.WORLD_W - 24) {
+      for (let i = 0; i < this.woodsTrees.length; i++) {
+        const tree = this.woodsTrees[i];
+        const dx = px - tree.x;
+        const dy = py - tree.y;
+        const occR = tree.r + 3;
+        if (dx * dx + dy * dy <= occR * occR) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Zero-allocation unobstructed line-of-sight check between two world positions.
+   * Blocked by Mansion walls, intact closed doors, and Forest tree trunks.
+   */
+  hasLineOfSight(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    rooms: readonly Room[],
+  ): boolean {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= 12) return true;
+    const step = 10;
+    const steps = Math.ceil(dist / step);
+    const inv = 1 / steps;
+    for (let i = 1; i < steps; i++) {
+      const t = i * inv;
+      if (this.isVisionPointBlocked(x1 + dx * t, y1 + dy * t, rooms)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Casts a short sight ray along `angle` up to `maxDist`, returning the unobstructed distance.
+   * Used by the renderer to clip the Monster's Canvas 2D vision cone cleanly against walls & trees.
+   */
+  castVisionRay(
+    ox: number,
+    oy: number,
+    angle: number,
+    maxDist: number,
+    rooms: readonly Room[],
+  ): number {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const step = 12;
+    for (let d = step; d < maxDist; d += step) {
+      if (this.isVisionPointBlocked(ox + cos * d, oy + sin * d, rooms)) {
+        return Math.max(10, d - step * 0.45);
+      }
+    }
+    return maxDist;
   }
 }

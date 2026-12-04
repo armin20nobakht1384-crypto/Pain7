@@ -132,7 +132,7 @@ function placeOrUpgradeRoomBuilding(
   maxLv: number,
   mutation: MutationTrait | null = null,
 ): boolean {
-  const emptySlot = rm.slots.find((slot) => slot.building === null);
+  const emptySlot = rm.slots.find((slot) => !slot.locked && slot.building === null);
   if (emptySlot) {
     emptySlot.building = createRoomBuilding(kind, Math.min(maxLv, minTargetLv), mutation);
     return true;
