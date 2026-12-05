@@ -1,4 +1,9 @@
 import { Config } from './config';
+import {
+  DIRECTOR_PATROL_WAYPOINTS,
+  HorrorAIDirector,
+  type DirectorPatrolWaypoint,
+} from './aiDirector';
 import { GridNav } from './nav';
 import {
   estimateForestTravelDist,
@@ -72,19 +77,8 @@ interface BotExtendedWorldView extends WorldView {
 const TWO_PI = Math.PI * 2;
 const HELL_ZONE_HEAL_X = 360;
 const HELL_ZONE_HEAL_Y = 1415;
-
-// Curated patrol loop across Mansion corridors AND all 3 Cursed Forest wings (zero player GPS!)
-const MONSTER_PATROL_WAYPOINTS: ReadonlyArray<Readonly<{ x: number; y: number }>> = [
-  { x: 360, y: 200 },  // North Spine Hall
-  { x: 360, y: -150 }, // North Forest Clearing
-  { x: 360, y: 560 },  // Central Hall
-  { x: 140, y: 820 },  // West Grand Corridor
-  { x: -160, y: 780 }, // West Forest Wing
-  { x: 360, y: 820 },  // Mid Crossroad
-  { x: 580, y: 820 },  // East Grand Corridor
-  { x: 880, y: 780 },  // East Forest Wing
-  { x: 360, y: 1120 }, // South Spine Hall
-];
+const MONSTER_HELL_RETREAT_MAX_TOTAL_SEC = 14.0;
+const MONSTER_HELL_RETREAT_MAX_STAY_SEC = 9.5;
 
 function wrapAngle(a: number): number {
   let out = a;
@@ -160,6 +154,8 @@ function getBuildingTable(kind: BuildingKind): ReadonlyArray<{ cost: number }> {
 export class BotController implements IActorController {
   private readonly nav: GridNav;
   private readonly rng: () => number;
+  /** Brain 1: Hidden Horror AI Director (coarse region awareness, Menace sawtooth pacing, invisible DDA) */
+  readonly director: HorrorAIDirector;
   private thinkT = 0;
 
   // Scratch vector for zero-allocation tree avoidance steering
@@ -168,10 +164,12 @@ export class BotController implements IActorController {
   // Survivor bot private AI state
   private readonly survivorMem = new Map<string, SurvivorBotMemory>();
 
-  // Monster bot private AI state (never stored on engine's Monster entity)
+  // Brain 2: Monster bot private AI state (never stored on engine's Monster entity)
   private monsterRoomId: number | null = null;
   private monsterEngagedHp: number = Config.MONSTERS[0].hp;
   private monsterRetreat = false;
+  private monsterHellRetreatElapsedT = 0;
+  private monsterHellStayT = 0;
   private monsterAvoidRoomId: number | null = null;
   private monsterAvoidT = 0;
   private monsterRoamPauseT = 0;
@@ -184,7 +182,7 @@ export class BotController implements IActorController {
   private monsterDetourSign: 1 | -1 = 1;
   private monsterDetourT = 0;
 
-  // 3-State Stealth Perception (PATROL -> INVESTIGATE (?) -> CHASE (!))
+  // Brain 2: 3-State Stealth Perception (PATROL -> INVESTIGATE (?) -> CHASE (!))
   private monsterAwareness: MonsterAwarenessState = 'PATROL';
   private monsterVisionAngle = Math.PI * 0.5;
   private monsterChaseTargetId: string | null = null;
@@ -198,24 +196,30 @@ export class BotController implements IActorController {
   private monsterInvestigateBaseAngle = 0;
   private monsterLastHeardRippleKey = '';
 
-  // Patrol & 60/40 Pressure Balance with Player-Target Cooldown
-  private monsterPatrolIdx = 0;
+  // Director-Guided Patrol & Sawtooth Door Pressure State
+  private monsterPatrolWp: DirectorPatrolWaypoint = DIRECTOR_PATROL_WAYPOINTS[0];
   private monsterPatrolLegT = 0;
   private monsterDoorSiegeT = 0;
+  private monsterSiegeActiveNow = false;
   private monsterPlayerTargetCooldownT = 0;
   private monsterPressuredPlayerRoom = false;
+  private monsterWasDetourActive = false;
 
   constructor(nav: GridNav, rng: () => number = Math.random) {
     this.nav = nav;
     this.rng = rng;
+    this.director = new HorrorAIDirector(rng);
   }
 
   reset(): void {
     this.thinkT = 0;
+    this.director.reset();
     this.survivorMem.clear();
     this.monsterRoomId = null;
     this.monsterEngagedHp = Config.MONSTERS[0].hp;
     this.monsterRetreat = false;
+    this.monsterHellRetreatElapsedT = 0;
+    this.monsterHellStayT = 0;
     this.monsterAvoidRoomId = null;
     this.monsterAvoidT = 0;
     this.monsterRoamPauseT = 0;
@@ -239,11 +243,14 @@ export class BotController implements IActorController {
     this.monsterInvestigateSearching = false;
     this.monsterInvestigateBaseAngle = 0;
     this.monsterLastHeardRippleKey = '';
-    this.monsterPatrolIdx = Math.floor(this.rng() * MONSTER_PATROL_WAYPOINTS.length);
+    this.monsterPatrolWp =
+      DIRECTOR_PATROL_WAYPOINTS[Math.floor(this.rng() * DIRECTOR_PATROL_WAYPOINTS.length)];
     this.monsterPatrolLegT = 0;
     this.monsterDoorSiegeT = 0;
+    this.monsterSiegeActiveNow = false;
     this.monsterPlayerTargetCooldownT = 0;
     this.monsterPressuredPlayerRoom = false;
+    this.monsterWasDetourActive = false;
   }
 
   private nextReactionDelay(personality: BotPersonality = 'CAUTIOUS'): number {
@@ -1315,10 +1322,26 @@ export class BotController implements IActorController {
     world: BotExtendedWorldView,
     dispatch: CommandDispatcher,
   ): void {
-    const aggMult = world.monsterScaling?.aggressionMult ?? 1.0;
+    // =========================================================================
+    // BRAIN 1: Hidden Horror AI Director (4-stage sawtooth, Menace, coarse region, DDA)
+    //          NEVER feeds exact player coordinates to Brain 2!
+    // =========================================================================
+    const directive = this.director.update(dt, world, m, {
+      monsterAwareness: this.monsterAwareness,
+      monsterChaseTargetId: this.monsterChaseTargetId,
+      monsterSiegeRoomId: this.monsterRoomId,
+      monsterSiegeActive: this.monsterSiegeActiveNow,
+      monsterRetreating: this.monsterRetreat,
+      playerTargetCooldownT: this.monsterPlayerTargetCooldownT,
+    });
+    this.monsterSiegeActiveNow = false;
+
+    const baseAggMult = world.monsterScaling?.aggressionMult ?? 1.0;
+    const aggMult = Math.max(0.74, Math.min(1.42, baseAggMult + directive.ddaAggressionOffset));
     const bloodMoon = world.nightEvent?.id === 'blood_moon' && world.nightEvent.timer > 0;
     const baseVisionRange = Math.round(
-      (225 + (aggMult - 0.85) * 65 + (bloodMoon ? 24 : 0)) * (this.monsterRetreat ? 0.82 : 1),
+      (225 + (aggMult - 0.85) * 65 + directive.visionRangeBonus + (bloodMoon ? 24 : 0)) *
+        (this.monsterRetreat ? 0.82 : 1),
     );
     const visionHalfAngle = this.monsterAwareness === 'PATROL' ? 0.58 : 0.68;
 
@@ -1334,12 +1357,18 @@ export class BotController implements IActorController {
         investigateX: this.monsterAwareness === 'INVESTIGATE' ? this.monsterInvestigateX : undefined,
         investigateY: this.monsterAwareness === 'INVESTIGATE' ? this.monsterInvestigateY : undefined,
         spottedPlayer,
+        directorSpeedMult: directive.speedMult,
+        directorSurge: directive.surge,
+        directorLootLuck: directive.lootLuck01,
       });
     };
 
     if (world.phase === 'PREP') {
       this.monsterAwareness = 'PATROL';
       this.monsterRetreat = false;
+      this.monsterHellRetreatElapsedT = 0;
+      this.monsterHellStayT = 0;
+      this.monsterWasDetourActive = false;
       emitAwareness(false);
       return;
     }
@@ -1451,27 +1480,51 @@ export class BotController implements IActorController {
     };
 
     // =========================================================================
-    // 1. Wounded Escape Phase (<30% HP -> limp to bottom Hell Zone to heal)
-    //    Strictly respects Hell Zone Heal Cooldown so Monster cannot infinite-heal!
+    // 1. STRICT HELL ZONE RETREAT RULE (Only when genuinely wounded <30% HP!)
+    //    Never retreats on light chip damage. Brief & hard-capped so it cannot stall.
     // =========================================================================
     const hellCanHeal = world.hellZone
       ? world.hellZone.canMonsterHealInHellZone()
       : (m.hellHealCooldownT ?? 0) <= 0;
     const hpRatio = m.maxHp > 0 ? m.hp / m.maxHp : 1;
 
-    if (!this.monsterRetreat && hpRatio <= Config.MONSTER_RETREAT_HP_PCT && hellCanHeal) {
+    if (
+      world.phase === 'NIGHT' &&
+      !this.monsterRetreat &&
+      hpRatio < Config.MONSTER_RETREAT_HP_PCT &&
+      hellCanHeal
+    ) {
       this.monsterRetreat = true;
+      this.monsterHellRetreatElapsedT = 0;
+      this.monsterHellStayT = 0;
       this.monsterRoomId = null;
       this.monsterChaseTargetId = null;
       this.monsterAwareness = 'PATROL';
       this.monsterInvestigateTimer = 0;
       this.monsterPath = [];
+      this.director.notifyMonsterWoundedRetreat();
     } else if (this.monsterRetreat) {
-      // Exit Wounded Escape once Hell Zone healing finishes/locks onto cooldown OR HP recovers enough
-      if (!hellCanHeal || hpRatio >= 0.66) {
+      this.monsterHellRetreatElapsedT += dt;
+      if (m.y >= Config.WORLD_H) {
+        this.monsterHellStayT += dt;
+      }
+      // Strictly capped exit: leave as soon as heal finishes/locks, HP >= 56%, stay cap, or trip cap hits
+      if (
+        !hellCanHeal ||
+        hpRatio >= 0.56 ||
+        this.monsterHellStayT >= MONSTER_HELL_RETREAT_MAX_STAY_SEC ||
+        this.monsterHellRetreatElapsedT >= MONSTER_HELL_RETREAT_MAX_TOTAL_SEC
+      ) {
         this.monsterRetreat = false;
+        this.monsterHellRetreatElapsedT = 0;
+        this.monsterHellStayT = 0;
         this.monsterPath = [];
-        this.monsterPatrolLegT = 2.5;
+        this.monsterPatrolWp = this.director.selectBiasedPatrolWaypoint(
+          m.x,
+          m.y,
+          this.monsterPatrolWp.id,
+        );
+        this.monsterPatrolLegT = 1.8;
       }
     }
 
@@ -1481,6 +1534,10 @@ export class BotController implements IActorController {
       this.monsterChaseTargetId = null;
       this.monsterInvestigateTimer = 0;
       this.monsterRoomId = null;
+      this.monsterRetreat = false;
+      this.monsterHellRetreatElapsedT = 0;
+      this.monsterHellStayT = 0;
+      this.monsterWasDetourActive = false;
       const inHellShelter = m.y >= Config.WORLD_H + 55;
       if (!inHellShelter && Math.hypot(m.x - HELL_ZONE_HEAL_X, m.y - HELL_ZONE_HEAL_Y) > 28) {
         follow(HELL_ZONE_HEAL_X, HELL_ZONE_HEAL_Y);
@@ -1491,7 +1548,7 @@ export class BotController implements IActorController {
       return;
     }
 
-    // Active Wounded Escape ("Hunt the Hunter"): limp down toward bottom Hell Zone
+    // Active Wounded Escape (<30% HP): limp down toward bottom Hell Zone for a brief, capped heal stop
     if (this.monsterRetreat) {
       this.monsterAwareness = 'PATROL';
       this.monsterChaseTargetId = null;
@@ -1500,7 +1557,7 @@ export class BotController implements IActorController {
       if (distToHealSpot > 28) {
         follow(HELL_ZONE_HEAL_X, HELL_ZONE_HEAL_Y);
       } else {
-        // Inside Hell Zone sanctuary — stand still to gradually recover (players can still interrupt!)
+        // Inside Hell Zone sanctuary — stand still briefly to recover up to cap (players can still interrupt!)
         dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
         this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, -Math.PI * 0.5, 3.0 * dt);
       }
@@ -1509,7 +1566,7 @@ export class BotController implements IActorController {
     }
 
     // =========================================================================
-    // 2. TRUE DIRECTIONAL VISION CONE PERCEPTION (No Omniscience!)
+    // 2. BRAIN 2: TRUE DIRECTIONAL VISION CONE PERCEPTION (No Omniscience!)
     //    CHASE (!) triggers ONLY when an exposed survivor enters the directional
     //    vision cone with unobstructed line-of-sight past walls & forest trees.
     // =========================================================================
@@ -1570,9 +1627,9 @@ export class BotController implements IActorController {
       follow(spottedTarget.x, spottedTarget.y, true);
 
       const trueDist = Math.hypot(spottedTarget.x - m.x, spottedTarget.y - m.y);
-      if (trueDist < 195 && m.skills.frenzy.cd <= 0 && aggMult >= 0.88) {
+      if (trueDist < 195 && m.skills.frenzy.cd <= 0 && aggMult >= 0.86) {
         dispatch(m.id, { type: 'useSkill', skill: 'frenzy' });
-      } else if (trueDist > 130 && trueDist < 260 && m.skills.dash.cd <= 0 && aggMult >= 0.95) {
+      } else if (trueDist > 130 && trueDist < 260 && m.skills.dash.cd <= 0 && aggMult >= 0.93) {
         dispatch(m.id, { type: 'useSkill', skill: 'dash' });
       }
       emitAwareness(spottedTarget.isPlayer);
@@ -1601,7 +1658,7 @@ export class BotController implements IActorController {
     }
 
     // =========================================================================
-    // 3. APPROXIMATE LOCAL SOUND INVESTIGATION (INVESTIGATE — '?' Yellow)
+    // 3. BRAIN 2: APPROXIMATE LOCAL SOUND INVESTIGATION (INVESTIGATE — '?' Yellow)
     //    Triggered by local gunfire, crate breaks, and Warding Shrines within
     //    realistic hearing radius (never cross-map!). Moves to offset area.
     // =========================================================================
@@ -1665,69 +1722,166 @@ export class BotController implements IActorController {
         return;
       }
 
-      // Saw nobody after brief search -> drop back to PATROL and move on
+      // Saw nobody after brief search -> drop back to Director-biased PATROL
       this.monsterAwareness = 'PATROL';
       this.monsterInvestigateSearching = false;
       this.monsterPath = [];
-      this.monsterPatrolLegT = 3.5;
+      this.monsterPatrolWp = this.director.selectBiasedPatrolWaypoint(
+        m.x,
+        m.y,
+        this.monsterPatrolWp.id,
+      );
+      this.monsterPatrolLegT = 2.8;
     }
 
     // =========================================================================
-    // 4. PATROL & 60/40 NIGHT ROOM PRESSURE (with Player-Target Cooldown)
+    // 4. DIRECTOR-BIASED PATROL & 4-STAGE SAWTOOTH ROOM PRESSURE
+    //    - BUILD_UP / SUSTAIN_PEAK: ~70% tension focused on Player's half/wing/door
+    //    - PEAK_FADE / BREATHER: capped 8-12s detour to harass an AI Survivor room
     // =========================================================================
     this.monsterAwareness = 'PATROL';
 
     const validRoom = (id: number) => {
       const r = world.rooms[id];
-      return (
-        Boolean(r) &&
-        r.ownerId !== null &&
-        world.survivors.some((s) => s.id === r.ownerId && s.alive)
-      );
+      if (!r || r.ownerId === null) return false;
+      for (let i = 0; i < world.survivors.length; i++) {
+        const sv = world.survivors[i];
+        if (sv.id === r.ownerId && sv.alive) return true;
+      }
+      return false;
     };
 
-    const getRoomOwner = (r: Room): Survivor | undefined =>
-      world.survivors.find((s) => s.id === r.ownerId && s.alive);
-
-    // Brief roam/patrol leg between sieges across mansion corridors & forest wings
-    if (this.monsterPatrolLegT > 0 || this.monsterRoamPauseT > 0) {
-      this.monsterPatrolLegT = Math.max(0, this.monsterPatrolLegT - dt);
-      this.monsterRoamPauseT = Math.max(0, this.monsterRoamPauseT - dt);
-      const wp = MONSTER_PATROL_WAYPOINTS[this.monsterPatrolIdx % MONSTER_PATROL_WAYPOINTS.length];
-      if (Math.hypot(wp.x - m.x, wp.y - m.y) <= 34) {
-        this.monsterPatrolIdx = (this.monsterPatrolIdx + 1) % MONSTER_PATROL_WAYPOINTS.length;
-        this.monsterPath = [];
-      } else {
-        follow(wp.x, wp.y);
+    const getRoomOwner = (r: Room): Survivor | undefined => {
+      for (let i = 0; i < world.survivors.length; i++) {
+        const sv = world.survivors[i];
+        if (sv.id === r.ownerId && sv.alive) return sv;
       }
-      emitAwareness(false);
-      return;
-    }
+      return undefined;
+    };
 
-    // Helper: break off current door siege and enforce Player-Target Cooldown when leaving Player's door
-    const breakOffCurrentRoom = (triggerHiss: boolean) => {
+    const advanceBiasedPatrolWaypoint = () => {
+      this.monsterPatrolWp = this.director.selectBiasedPatrolWaypoint(
+        m.x,
+        m.y,
+        this.monsterPatrolWp.id,
+      );
+      this.monsterPath = [];
+    };
+
+    // Helper: break off current door siege and coordinate with Brain 1
+    const breakOffCurrentRoom = (triggerHiss: boolean, fromTurretRepel: boolean) => {
       if (this.monsterRoomId === null) return;
       const prevRoom = world.rooms[this.monsterRoomId];
       const prevOwner = prevRoom ? getRoomOwner(prevRoom) : undefined;
+      const wasPlayerRoom = Boolean(prevOwner?.isPlayer || this.monsterPressuredPlayerRoom);
       if (triggerHiss) {
         dispatch(m.id, { type: 'hiss' });
       }
       this.monsterAvoidRoomId = this.monsterRoomId;
-      this.monsterAvoidT = 10.0;
-      if (prevOwner?.isPlayer || this.monsterPressuredPlayerRoom) {
-        // Enforce Player-Target Cooldown so Monster MUST patrol & pressure AI rooms before returning!
-        const baseCd = 23.0 / Math.max(0.85, Math.min(1.22, aggMult));
-        this.monsterPlayerTargetCooldownT = Math.max(18, Math.min(28, baseCd + this.rng() * 4));
+      this.monsterAvoidT = 9.0;
+      if (wasPlayerRoom) {
+        if (fromTurretRepel) {
+          // Earned fortified-door repel lockout (prevents immediate door camping while Director runs 8-12s AI detour)
+          const baseCd = 21.0 / Math.max(0.85, Math.min(1.16, aggMult));
+          this.monsterPlayerTargetCooldownT = Math.max(18.5, Math.min(25.0, baseCd + this.rng() * 3.0));
+        } else {
+          // Natural peak release aligns cleanly with the capped 8-12s AI detour
+          this.monsterPlayerTargetCooldownT = Math.max(
+            this.monsterPlayerTargetCooldownT,
+            Math.max(8.5, Math.min(12.5, directive.aiDetourRemainingT || 10.0)),
+          );
+        }
+        this.director.notifyPlayerDoorRepelled(world, m);
+      } else if (directive.aiDetourActive) {
+        this.director.notifyDetourRoomFinished();
       }
       this.monsterPressuredPlayerRoom = false;
       this.monsterRoomId = null;
       this.monsterDoorSiegeT = 0;
       this.monsterPath = [];
       this.monsterEngagedHp = m.hp;
-      // Pick next patrol waypoint away from current door
-      this.monsterPatrolIdx = (this.monsterPatrolIdx + 1 + Math.floor(this.rng() * 2)) % MONSTER_PATROL_WAYPOINTS.length;
-      this.monsterPatrolLegT = 3.2 + this.rng() * 2.0;
+      advanceBiasedPatrolWaypoint();
+      // Keep patrol transitions crisp so detour or return-to-player starts promptly
+      this.monsterPatrolLegT = directive.aiDetourActive ? 0 : 2.0 + this.rng() * 1.4;
     };
+
+    // Handle Director 4-stage transition into / out of capped 8-12s AI Survivor Detour
+    if (directive.aiDetourActive && !this.monsterWasDetourActive) {
+      // Entered PEAK_FADE -> immediately release Player's door and route to AI Survivor room!
+      const curRoom = this.monsterRoomId !== null ? world.rooms[this.monsterRoomId] : null;
+      const curOwner = curRoom ? getRoomOwner(curRoom) : undefined;
+      if (curOwner?.isPlayer || this.monsterPressuredPlayerRoom) {
+        this.monsterAvoidRoomId = this.monsterRoomId;
+        this.monsterAvoidT = Math.max(this.monsterAvoidT, directive.aiDetourRemainingT + 1.5);
+        this.monsterPlayerTargetCooldownT = Math.max(
+          this.monsterPlayerTargetCooldownT,
+          Math.max(8.5, directive.aiDetourRemainingT),
+        );
+        this.monsterPressuredPlayerRoom = false;
+      }
+      this.monsterPatrolLegT = 0;
+      this.monsterRoamPauseT = 0;
+      this.monsterDoorSiegeT = 0;
+      this.monsterEngagedHp = m.hp;
+      this.monsterPath = [];
+      if (directive.detourRoomId !== null && validRoom(directive.detourRoomId)) {
+        this.monsterRoomId = directive.detourRoomId;
+      } else {
+        this.monsterRoomId = null;
+        advanceBiasedPatrolWaypoint();
+      }
+    } else if (!directive.aiDetourActive && this.monsterWasDetourActive) {
+      // Capped 8-12s AI Survivor detour just finished -> BUILD_UP pulls Monster back toward Player's zone!
+      const curRoom = this.monsterRoomId !== null ? world.rooms[this.monsterRoomId] : null;
+      const curOwner = curRoom ? getRoomOwner(curRoom) : undefined;
+      if (curOwner && !curOwner.isPlayer) {
+        this.monsterRoomId = null;
+        this.monsterDoorSiegeT = 0;
+        this.monsterPath = [];
+      }
+      advanceBiasedPatrolWaypoint();
+      // Brief biased patrol leg into the Player's half/wing (so it stalks in naturally rather than teleport-beelining)
+      this.monsterPatrolLegT = 2.6 + this.rng() * 1.4;
+    }
+    this.monsterWasDetourActive = directive.aiDetourActive;
+
+    // Active PEAK_FADE / BREATHER: strictly honor capped 8-12s AI Survivor detour
+    if (directive.aiDetourActive) {
+      // Never linger on Player's room during relief detour
+      if (this.monsterRoomId !== null) {
+        const rm = world.rooms[this.monsterRoomId];
+        const owner = rm ? getRoomOwner(rm) : undefined;
+        if (!rm || !owner || owner.isPlayer) {
+          this.monsterRoomId =
+            directive.detourRoomId !== null && validRoom(directive.detourRoomId)
+              ? directive.detourRoomId
+              : null;
+          this.monsterPressuredPlayerRoom = false;
+          this.monsterDoorSiegeT = 0;
+          this.monsterEngagedHp = m.hp;
+          this.monsterPath = [];
+        }
+      } else if (directive.detourRoomId !== null && validRoom(directive.detourRoomId)) {
+        this.monsterRoomId = directive.detourRoomId;
+        this.monsterPressuredPlayerRoom = false;
+        this.monsterDoorSiegeT = 0;
+        this.monsterEngagedHp = m.hp;
+        this.monsterPath = [];
+      }
+    }
+
+    // Director-biased patrol leg across Player's half / nearby corridors & forest wings
+    if (!directive.aiDetourActive && (this.monsterPatrolLegT > 0 || this.monsterRoamPauseT > 0)) {
+      this.monsterPatrolLegT = Math.max(0, this.monsterPatrolLegT - dt);
+      this.monsterRoamPauseT = Math.max(0, this.monsterRoamPauseT - dt);
+      if (Math.hypot(this.monsterPatrolWp.x - m.x, this.monsterPatrolWp.y - m.y) <= 34) {
+        advanceBiasedPatrolWaypoint();
+      } else {
+        follow(this.monsterPatrolWp.x, this.monsterPatrolWp.y);
+      }
+      emitAwareness(false);
+      return;
+    }
 
     if (slow) {
       // Check turret-repel (>24% max HP lost at this door) OR siege window timeout
@@ -1735,24 +1889,35 @@ export class BotController implements IActorController {
       const weakDoorAlmostBroken = Boolean(
         curRoom && !curRoom.doorBroken && curRoom.doorLv <= 1 && curRoom.doorHp < curRoom.doorMaxHp * 0.55,
       );
-      const maxSiegeWindow = 10.5 + aggMult * 1.5;
+      const maxSiegeWindow = directive.aiDetourActive
+        ? Math.max(4.5, directive.aiDetourRemainingT + 0.5)
+        : 9.8 + aggMult * 1.6;
+      const repelledByTurrets =
+        this.monsterRoomId !== null && shouldRetargetDoor(this.monsterEngagedHp, m.hp, m.maxHp);
 
       if (
         this.monsterRoomId !== null &&
-        (shouldRetargetDoor(this.monsterEngagedHp, m.hp, m.maxHp) ||
-          this.monsterDoorSiegeT >= maxSiegeWindow)
+        (repelledByTurrets || this.monsterDoorSiegeT >= maxSiegeWindow)
       ) {
-        if (weakDoorAlmostBroken && this.monsterDoorSiegeT < maxSiegeWindow + 3.0) {
+        if (
+          weakDoorAlmostBroken &&
+          !directive.aiDetourActive &&
+          this.monsterDoorSiegeT < maxSiegeWindow + 2.5
+        ) {
           if (m.skills.roar.cd <= 0) {
             dispatch(m.id, { type: 'useSkill', skill: 'roar' });
           }
           this.monsterEngagedHp = m.hp;
         } else {
-          const otherRoomsExist = world.rooms.some(
-            (r) => r.id !== this.monsterRoomId && validRoom(r.id),
-          );
+          let otherRoomsExist = false;
+          for (let ri = 0; ri < world.rooms.length; ri++) {
+            if (world.rooms[ri].id !== this.monsterRoomId && validRoom(world.rooms[ri].id)) {
+              otherRoomsExist = true;
+              break;
+            }
+          }
           if (otherRoomsExist || this.monsterDoorSiegeT >= maxSiegeWindow) {
-            breakOffCurrentRoom(true);
+            breakOffCurrentRoom(true, repelledByTurrets);
             emitAwareness(false);
             return;
           }
@@ -1760,70 +1925,92 @@ export class BotController implements IActorController {
             dispatch(m.id, { type: 'useSkill', skill: 'roar' });
             this.monsterEngagedHp = m.hp;
           } else {
-            breakOffCurrentRoom(false);
+            breakOffCurrentRoom(false, repelledByTurrets);
             emitAwareness(false);
             return;
           }
         }
       }
 
-      // Select next siege target using 60/40 Pressure Balance & Player-Target Cooldown
-      if (this.monsterRoomId === null || !validRoom(this.monsterRoomId)) {
-        const validRooms = world.rooms.filter((r) => validRoom(r.id));
+      // Select next siege or patrol target when idle during BUILD_UP / SUSTAIN_PEAK
+      if (!directive.aiDetourActive && (this.monsterRoomId === null || !validRoom(this.monsterRoomId))) {
         let playerRoom: Room | null = null;
-        const aiRooms: Room[] = [];
-        for (let i = 0; i < validRooms.length; i++) {
-          const r = validRooms[i];
+        let bestAiRoom: Room | null = null;
+        let bestAiScore = -99999;
+        let aiRoomCount = 0;
+
+        for (let i = 0; i < world.rooms.length; i++) {
+          const r = world.rooms[i];
+          if (!validRoom(r.id)) continue;
           const owner = getRoomOwner(r);
           if (owner?.isPlayer) {
             playerRoom = r;
           } else {
-            aiRooms.push(r);
+            aiRoomCount++;
           }
         }
 
-        const pickBestAiRoom = (): Room | null => {
-          const pool =
-            aiRooms.length > 1 && this.monsterAvoidRoomId !== null
-              ? aiRooms.filter((r) => r.id !== this.monsterAvoidRoomId)
-              : aiRooms;
-          let bestRm: Room | null = null;
-          let bestScore = -9999;
-          for (let i = 0; i < pool.length; i++) {
-            const r = pool[i];
-            let turrets = 0;
-            for (let si = 0; si < r.slots.length; si++) {
-              if (r.slots[si].building?.kind === 'turret') turrets++;
-            }
-            const distToDoor = Math.hypot(r.door.outX - m.x, r.door.outY - m.y);
-            const score =
-              (r.doorBroken ? 120 : 0) -
-              r.doorLv * 26 -
-              turrets * 22 -
-              distToDoor * 0.08 +
-              (this.rng() - 0.5) * 28;
-            if (score > bestScore) {
-              bestScore = score;
-              bestRm = r;
-            }
+        // Score best AI room (favoring ones closer to Monster & avoiding immediate repeat)
+        for (let i = 0; i < world.rooms.length; i++) {
+          const r = world.rooms[i];
+          if (!validRoom(r.id)) continue;
+          const owner = getRoomOwner(r);
+          if (!owner || owner.isPlayer) continue;
+          if (aiRoomCount > 1 && r.id === this.monsterAvoidRoomId) continue;
+
+          let turrets = 0;
+          for (let si = 0; si < r.slots.length; si++) {
+            if (r.slots[si].building?.kind === 'turret') turrets++;
           }
-          return bestRm;
-        };
+          const distToDoor = Math.hypot(r.door.outX - m.x, r.door.outY - m.y);
+          const score =
+            (r.doorBroken ? 120 : 0) -
+            r.doorLv * 24 -
+            turrets * 20 -
+            distToDoor * 0.09 +
+            (this.rng() - 0.5) * 28;
+          if (score > bestAiScore) {
+            bestAiScore = score;
+            bestAiRoom = r;
+          }
+        }
+
+        // If Player is actively roaming outside in a Forest wing, bias Monster to stalk
+        // Director-selected static patrol waypoints in/near that wing instead of blindly camping an empty door!
+        const playerRoamingForest =
+          !directive.playerInOwnRoom && directive.playerRegion.endsWith('FOREST');
+        if (playerRoamingForest && this.rng() < 0.74) {
+          this.monsterRoomId = null;
+          this.monsterPressuredPlayerRoom = false;
+          advanceBiasedPatrolWaypoint();
+          this.monsterPatrolLegT = 4.2 + this.rng() * 2.2;
+          emitAwareness(false);
+          return;
+        }
 
         let chosen: Room | null = null;
         const playerEligible =
           playerRoom !== null &&
           this.monsterPlayerTargetCooldownT <= 0 &&
-          (aiRooms.length === 0 || playerRoom.id !== this.monsterAvoidRoomId);
+          (aiRoomCount === 0 || playerRoom.id !== this.monsterAvoidRoomId);
 
-        if (playerEligible && aiRooms.length > 0) {
-          // 60/40 Pressure Balance: ~60% primary tension on Player when off cooldown, ~40% on AI Survivors
-          chosen = this.rng() < 0.60 ? playerRoom : pickBestAiRoom();
-        } else if (aiRooms.length > 0) {
-          // Player-Target Cooldown active (or avoided) -> MUST pressure AI Survivor rooms!
-          chosen = pickBestAiRoom();
-        } else if (playerRoom) {
-          // Only Player room remains alive
+        if (playerEligible && bestAiRoom) {
+          // Director-weighted ~70% Player tension during BUILD_UP / SUSTAIN_PEAK!
+          chosen = this.rng() < directive.playerRoomBias ? playerRoom : bestAiRoom;
+        } else if (playerEligible) {
+          chosen = playerRoom;
+        } else if (this.monsterPlayerTargetCooldownT > 0 && this.rng() < 0.55) {
+          // Player's fortified door is still on anti-camp cooldown after AI detour ended:
+          // prowl nearby corridors in Player's half of the map to maintain tension fairly!
+          this.monsterRoomId = null;
+          this.monsterPressuredPlayerRoom = false;
+          advanceBiasedPatrolWaypoint();
+          this.monsterPatrolLegT = 3.2 + this.rng() * 1.6;
+          emitAwareness(false);
+          return;
+        } else if (bestAiRoom) {
+          chosen = bestAiRoom;
+        } else if (playerRoom && this.monsterPlayerTargetCooldownT <= 0) {
           chosen = playerRoom;
         }
 
@@ -1838,6 +2025,9 @@ export class BotController implements IActorController {
     if (this.monsterRoomId !== null) {
       const r = world.rooms[this.monsterRoomId];
       if (!r || !validRoom(r.id)) {
+        if (directive.aiDetourActive) {
+          this.director.notifyDetourRoomFinished();
+        }
         this.monsterRoomId = null;
         emitAwareness(false);
         return;
@@ -1851,7 +2041,7 @@ export class BotController implements IActorController {
           follow(checkX, checkY);
         } else {
           // Breached room is empty -> break off and patrol
-          breakOffCurrentRoom(false);
+          breakOffCurrentRoom(false, false);
         }
       } else {
         const doorDx = Math.max(0, Math.abs(m.x - r.door.x) - Config.TILE * 0.5);
@@ -1861,23 +2051,22 @@ export class BotController implements IActorController {
           follow(r.door.outX, r.door.outY);
         } else {
           // Actively sieging door -> face the door & accumulate siege window timer
+          this.monsterSiegeActiveNow = true;
           this.monsterDoorSiegeT += dt;
           const doorAng = Math.atan2(r.door.y - m.y, r.door.x - m.x);
           this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, doorAng, 6.0 * dt);
           dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
-          if (m.skills.frenzy.cd <= 0 && aggMult >= 0.90) {
+          if (m.skills.frenzy.cd <= 0 && aggMult >= 0.88 && !directive.aiDetourActive) {
             dispatch(m.id, { type: 'useSkill', skill: 'frenzy' });
           }
         }
       }
     } else {
-      // No occupied rooms available -> patrol corridors & forest wings
-      const wp = MONSTER_PATROL_WAYPOINTS[this.monsterPatrolIdx % MONSTER_PATROL_WAYPOINTS.length];
-      if (Math.hypot(wp.x - m.x, wp.y - m.y) <= 34) {
-        this.monsterPatrolIdx = (this.monsterPatrolIdx + 1) % MONSTER_PATROL_WAYPOINTS.length;
-        this.monsterPath = [];
+      // No active door target -> patrol Director-biased static corridor & forest waypoints
+      if (Math.hypot(this.monsterPatrolWp.x - m.x, this.monsterPatrolWp.y - m.y) <= 34) {
+        advanceBiasedPatrolWaypoint();
       } else {
-        follow(wp.x, wp.y);
+        follow(this.monsterPatrolWp.x, this.monsterPatrolWp.y);
       }
     }
 

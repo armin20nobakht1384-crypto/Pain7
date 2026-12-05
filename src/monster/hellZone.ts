@@ -134,8 +134,9 @@ export const HELL_ZONE_SURVIVOR_LAVA_DPS_PCT = 0.1; // 10% max HP/sec continuous
 export const HELL_ZONE_SURVIVOR_SPEED_MULT = 0.75; // -25% movement speed
 export const HELL_ZONE_MONSTER_REGEN_PCT = 0.028; // Visibly gradual 2.8% max HP/sec recovery (no instant refill)
 export const HELL_ZONE_OUT_OF_COMBAT_SEC = 3.0;
-export const HELL_ZONE_MAX_HEAL_PER_VISIT_PCT = 0.36; // Max 36% max HP recovered per Hell Zone retreat
-export const HELL_ZONE_HEAL_COOLDOWN_SEC = 32.0; // Mandatory cooldown before Monster can dip back to heal again
+export const HELL_ZONE_MAX_HEAL_PER_VISIT_PCT = 0.26; // Brief, capped 26% max HP recovery per Hell Zone retreat
+export const HELL_ZONE_MAX_VISIT_STAY_SEC = 9.5; // Hard stay-time cap per heal visit so Monster cannot stall the match
+export const HELL_ZONE_HEAL_COOLDOWN_SEC = 38.0; // Mandatory cooldown before Monster can dip back to heal again
 
 export const HELL_DEMON_COUNT = 4; // 3-4 active demons
 export const HELL_DEMON_RESPAWN_SEC = 30.0; // Respawn every 30s
@@ -226,6 +227,8 @@ export class HellZoneSystem {
   monsterHealCooldownT = 0;
   /** Fraction of max HP healed during the current Hell Zone visit (capped at HELL_ZONE_MAX_HEAL_PER_VISIT_PCT) */
   monsterVisitHealedPct = 0;
+  /** Elapsed seconds spent inside Hell Zone during the current wounded heal visit (hard-capped at HELL_ZONE_MAX_VISIT_STAY_SEC) */
+  monsterVisitStayT = 0;
 
   private readonly _demons: HellDemon[];
   private readonly _bloodCrystals: BloodCrystalPickup[];
@@ -325,6 +328,7 @@ export class HellZoneSystem {
     this.isMonsterRegening = false;
     this.monsterHealCooldownT = 0;
     this.monsterVisitHealedPct = 0;
+    this.monsterVisitStayT = 0;
     this.monsterCombatTimer = 0;
     this.monsterRegenVfxTimer = 0;
     this.monsterWasInHell = false;
@@ -375,11 +379,12 @@ export class HellZoneSystem {
     );
   }
 
-  /** Returns true when Monster is eligible to use the Hell Zone for a gradual heal session. */
+  /** Returns true when Monster is eligible to use the Hell Zone for a brief, capped heal session. */
   canMonsterHealInHellZone(): boolean {
     return (
       this.monsterHealCooldownT <= 0 &&
-      this.monsterVisitHealedPct < HELL_ZONE_MAX_HEAL_PER_VISIT_PCT - 0.005
+      this.monsterVisitHealedPct < HELL_ZONE_MAX_HEAL_PER_VISIT_PCT - 0.005 &&
+      this.monsterVisitStayT < HELL_ZONE_MAX_VISIT_STAY_SEC - 0.05
     );
   }
 
@@ -635,6 +640,7 @@ export class HellZoneSystem {
       this.monsterHealCooldownT = Math.max(0, this.monsterHealCooldownT - dt);
       if (this.monsterHealCooldownT <= 0) {
         this.monsterVisitHealedPct = 0;
+        this.monsterVisitStayT = 0;
       }
     }
     if (monster && monsterAlive) {
@@ -885,13 +891,32 @@ export class HellZoneSystem {
       }
     }
 
-    // Apply visibly gradual Hell Zone recovery with per-visit cap & mandatory cooldown.
+    // Apply visibly gradual Hell Zone recovery with per-visit HP cap, hard stay-time cap, & mandatory cooldown.
     // Leaving the Hell Zone after healing >= 5% max HP also triggers the cooldown so Monster cannot yo-yo dip!
     if (this.monsterWasInHell && !monsterInHell && this.monsterVisitHealedPct >= 0.05 && this.monsterHealCooldownT <= 0) {
       this.monsterHealCooldownT = HELL_ZONE_HEAL_COOLDOWN_SEC;
       this.monsterVisitHealedPct = 0;
+      this.monsterVisitStayT = 0;
+    } else if (!monsterInHell) {
+      this.monsterVisitStayT = 0;
     }
     this.monsterWasInHell = monsterInHell;
+
+    // Track total stay duration inside Hell Zone whenever Monster is wounded & eligible to heal
+    if (
+      monster &&
+      monsterInHell &&
+      monster.hp > 0 &&
+      monster.hp < monster.maxHp - 0.5 &&
+      this.monsterHealCooldownT <= 0
+    ) {
+      this.monsterVisitStayT += dt;
+      if (this.monsterVisitStayT >= HELL_ZONE_MAX_VISIT_STAY_SEC) {
+        this.monsterHealCooldownT = HELL_ZONE_HEAL_COOLDOWN_SEC;
+        this.isMonsterRegening = false;
+        this.monsterRegenVfxTimer = 0;
+      }
+    }
 
     const canHealNow =
       Boolean(monster) &&
@@ -900,7 +925,8 @@ export class HellZoneSystem {
       (monster?.hp ?? 0) < (monster?.maxHp ?? 0) &&
       this.monsterCombatTimer <= 0 &&
       this.monsterHealCooldownT <= 0 &&
-      this.monsterVisitHealedPct < HELL_ZONE_MAX_HEAL_PER_VISIT_PCT;
+      this.monsterVisitHealedPct < HELL_ZONE_MAX_HEAL_PER_VISIT_PCT &&
+      this.monsterVisitStayT < HELL_ZONE_MAX_VISIT_STAY_SEC;
 
     if (canHealNow && monster) {
       this.isMonsterRegening = true;
@@ -926,9 +952,10 @@ export class HellZoneSystem {
         }
       }
 
-      // Lock out repeated dipping once the per-visit cap or full HP is reached
+      // Lock out repeated dipping once the per-visit HP cap, stay cap, or full HP is reached
       if (
         this.monsterVisitHealedPct >= HELL_ZONE_MAX_HEAL_PER_VISIT_PCT - 0.002 ||
+        this.monsterVisitStayT >= HELL_ZONE_MAX_VISIT_STAY_SEC ||
         monster.hp >= monster.maxHp - 0.5
       ) {
         this.monsterHealCooldownT = HELL_ZONE_HEAL_COOLDOWN_SEC;

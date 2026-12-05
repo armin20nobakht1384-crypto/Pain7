@@ -50,8 +50,9 @@ export class AudioSynth implements AudioPort {
   private currentPhase: GamePhase = 'PREP';
   private bedActive = false;
 
-  // Heartbeat scheduler state
+  // Heartbeat & proximity footstep-tension scheduler state
   private heartbeatTimer = 0;
+  private doorStepTensionTimer = 0;
 
   unlock(): void {
     if (typeof window === 'undefined') return;
@@ -97,21 +98,45 @@ export class AudioSynth implements AudioPort {
   updateProximity(dt: number, proximity01: number, isNight: boolean, active: boolean): void {
     if (!active || !isNight || this.muted || this.paused) {
       this.heartbeatTimer = Math.min(this.heartbeatTimer, 0.15);
+      this.doorStepTensionTimer = Math.min(this.doorStepTensionTimer, 0.25);
       return;
     }
     if (!this.ctx || this.ctx.state !== 'running') return;
-    if (proximity01 <= 0.05) {
+
+    const clampedProx = Math.max(0, Math.min(1, proximity01));
+    // Dynamically swell horror sub-drone resonance as Monster closes in near the player or room door
+    if (this.droneFilter && this.bedGain) {
+      const tNow = this.ctx.currentTime;
+      const proxLift = clampedProx > 0.25 ? (clampedProx - 0.25) / 0.75 : 0;
+      this.droneFilter.frequency.setTargetAtTime(84 + proxLift * 68, tNow, 0.18);
+      this.bedGain.gain.setTargetAtTime(0.24 + proxLift * 0.11, tNow, 0.18);
+    }
+
+    if (clampedProx <= 0.05) {
       this.heartbeatTimer = Math.min(this.heartbeatTimer, 0.15);
+      this.doorStepTensionTimer = Math.min(this.doorStepTensionTimer, 0.25);
       return;
     }
 
-    const bpm = computeHeartbeatBpm(proximity01);
+    const bpm = computeHeartbeatBpm(clampedProx);
     const interval = 60 / bpm;
 
     this.heartbeatTimer -= dt;
     if (this.heartbeatTimer <= 0) {
       this.heartbeatTimer = interval;
-      this.triggerHeartbeat(proximity01, bpm);
+      this.triggerHeartbeat(clampedProx, bpm);
+    }
+
+    // Subtle rising dread-step thud cadence when Monster stalks right outside the door/player (>= 0.56)
+    if (clampedProx >= 0.56) {
+      const stepTempo = Math.max(0.26, 0.54 - (clampedProx - 0.56) * 0.58);
+      this.doorStepTensionTimer -= dt;
+      if (this.doorStepTensionTimer <= 0) {
+        this.doorStepTensionTimer = stepTempo;
+        this.playDoorApproachTensionStep(this.ctx.currentTime, (clampedProx - 0.5) * 1.6);
+      }
+    } else {
+      this.doorStepTensionTimer = Math.min(this.doorStepTensionTimer, 0.22);
     }
   }
 
@@ -429,13 +454,41 @@ export class AudioSynth implements AudioPort {
   private triggerHeartbeat(proximity01: number, bpm: number): void {
     if (!this.ctx || !this.masterGain) return;
     const t = this.ctx.currentTime;
-    const vol = 0.1 + proximity01 * 0.36;
+    const vol = 0.11 + proximity01 * 0.4;
     const secondDelay = Math.max(0.11, Math.min(0.2, 0.17 * (75 / bpm)));
 
     // "Lub" — deeper primary systolic thump
-    this.scheduleHeartThump(t, 68, 32, 0.14, vol);
+    this.scheduleHeartThump(t, 68 + proximity01 * 8, 32, 0.14, vol);
     // "Dub" — tighter secondary diastolic thump
-    this.scheduleHeartThump(t + secondDelay, 58, 29, 0.11, vol * 0.72);
+    this.scheduleHeartThump(t + secondDelay, 58 + proximity01 * 6, 29, 0.11, vol * 0.75);
+
+    // Subtle chest-tightness breath tremor once threat enters close/door range
+    if (proximity01 > 0.52) {
+      const tense = Math.min(1, (proximity01 - 0.52) / 0.48);
+      this.playFilteredNoise(t, 0.13, 0.045 * tense, 'bandpass', 240 + tense * 180, 1.8);
+    }
+  }
+
+  private playDoorApproachTensionStep(t: number, tension01: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const v = Math.max(0.1, Math.min(1, tension01));
+    const osc = this.ctx.createOscillator();
+    const lp = this.ctx.createBiquadFilter();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(64, t);
+    osc.frequency.exponentialRampToValueAtTime(26, t + 0.11);
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(125 + v * 75, t);
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.08 + v * 0.11, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+    osc.connect(lp);
+    lp.connect(g);
+    g.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.15);
+    this.playFilteredNoise(t, 0.075, 0.035 + v * 0.055, 'bandpass', 360 + v * 140, 2.8);
   }
 
   private scheduleHeartThump(
@@ -528,7 +581,7 @@ export class AudioSynth implements AudioPort {
   private playMonsterFootstep(t: number, intensity: number): void {
     if (!this.ctx || !this.masterGain) return;
     const jitter = 0.92 + Math.random() * 0.16;
-    const vol = 0.05 + intensity * 0.24;
+    const vol = 0.05 + intensity * 0.28;
 
     // Deep muffled sub-thud
     const osc = this.ctx.createOscillator();
@@ -538,7 +591,7 @@ export class AudioSynth implements AudioPort {
     osc.frequency.setValueAtTime(74 * jitter, t);
     osc.frequency.exponentialRampToValueAtTime(28, t + 0.14);
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(140, t);
+    lp.frequency.setValueAtTime(140 + intensity * 70, t);
 
     g.gain.setValueAtTime(0.001, t);
     g.gain.linearRampToValueAtTime(vol, t + 0.012);
@@ -550,8 +603,12 @@ export class AudioSynth implements AudioPort {
     osc.start(t);
     osc.stop(t + 0.17);
 
-    // Muffled floor weight thump noise
+    // Muffled floor weight thump noise + subtle hallway floorboard creak when nearby
     this.playFilteredNoise(t, 0.11, vol * 0.45, 'lowpass', 200 * jitter, 1.0);
+    if (intensity > 0.5) {
+      const creakV = Math.min(1, (intensity - 0.5) * 1.8);
+      this.playFilteredNoise(t + 0.02, 0.09, 0.045 * creakV, 'bandpass', 410 * jitter, 3.6);
+    }
   }
 
   private playDoorImpact(t: number, intensity: number, breach: boolean): void {

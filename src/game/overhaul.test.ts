@@ -15,10 +15,13 @@ import {
 } from './engine';
 import { GridNav } from './nav';
 import {
+  CLEAR_VISION_HALO_RADIUS_PX,
   MAX_SHADOW_OVERLAY_ALPHA,
   MAX_VISION_RADIUS_PX,
   MIN_VISION_RADIUS_PX,
+  computeRoomFlickerDimFactor,
   computeVisibilityOverlayParams,
+  isEnemyInClearVisionHalo,
 } from './renderer';
 import {
   computeDuskNightFactor,
@@ -97,6 +100,32 @@ test('Visibility Safeguard: Night and Blackout overlays guarantee 80-110px perso
       }
     }
   }
+
+  // Deepened Night darkness >= 0.80 while preserving <= 0.88 cap
+  const normalNight = computeVisibilityOverlayParams(false, true, false, 1.0, 0);
+  assert.ok(normalNight.maxAlpha >= 0.8 && normalNight.maxAlpha <= MAX_SHADOW_OVERLAY_ALPHA);
+
+  // Personal vision halo reveals nearby enemies & hides distant ones (glowing eyes only in renderer)
+  assert.equal(
+    isEnemyInClearVisionHalo(360, 640 + CLEAR_VISION_HALO_RADIUS_PX - 12, 360, 640, false),
+    true,
+    'Enemy inside clear vision halo must reveal full body',
+  );
+  assert.equal(
+    isEnemyInClearVisionHalo(360, 640 + CLEAR_VISION_HALO_RADIUS_PX + 28, 360, 640, false),
+    false,
+    'Enemy outside clear vision halo must hide body for glowing-eyes-only rendering',
+  );
+  assert.equal(
+    isEnemyInClearVisionHalo(360, 640 + CLEAR_VISION_HALO_RADIUS_PX + 12, 360, 640, true),
+    true,
+    'Night Owl perk slightly extends personal clear vision reveal halo',
+  );
+
+  // Brief room door-approach electrical flicker envelope
+  assert.equal(computeRoomFlickerDimFactor(0), 0);
+  assert.ok(computeRoomFlickerDimFactor(1.05) >= 0.7, 'Flicker dip should darken room briefly');
+  assert.ok(computeRoomFlickerDimFactor(0.75) >= 0.9, 'Mid-sequence peak dip should flicker strongly');
 });
 
 test('Door Hitboxes: all 6 rooms (including bottom Rooms 4 & 5) remain tappable, upgradable, and attackable with +15px margin', () => {
@@ -618,6 +647,7 @@ test('Auto vs Manual Fire Mode: default auto-fire, manual tap + press-and-hold f
   player.x = 360;
   player.y = 400;
   player.shootCd = 0;
+  engine.hitstopTimer = 0;
   // Steer straight up (angle = -PI/2) so facing-direction fallback fires north
   engine.dispatch(player.id, { type: 'moveVec', dx: 0, dy: -1 });
   engine.dispatch(player.id, { type: 'setManualFireHeld', held: true });

@@ -48,11 +48,36 @@ export const Config = {
   // 3-Sided Cursed Forest gameplay tuning
   WOODS_SPEED_MULT: 1.12,
   WOODS_MAX_ZOMBIES: 12,
-  WOODS_ZOMBIE_HP: 45,
+  WOODS_ZOMBIE_HP: 105,
   WOODS_ZOMBIE_SPD: 54,
-  WOODS_ZOMBIE_DMG: 10,
-  WOODS_ZOMBIE_ATK_CD: 1.36,
+  WOODS_ZOMBIE_DMG: 14,
+  WOODS_ZOMBIE_ATK_CD: 1.05,
   WOODS_ZOMBIE_KILL_CASH: 18,
+  ZOMBIE_ARCHETYPES: {
+    stalker: {
+      baseHp: 105,
+      patrolSpd: 66,
+      sprintSpd: 118,
+      dmg: 14,
+      atkCd: 1.05,
+      windupDur: 0.30,
+      radius: 11,
+      aggroRange: 285,
+      armorDr: 0,
+    },
+    brute: {
+      baseHp: 260,
+      spd: 64,
+      maxSpd: 84,
+      dmg: 28,
+      doorDmg: 34,
+      atkCd: 1.42,
+      windupDur: 0.64,
+      radius: 16.5,
+      armorDr: 0.45,
+      playerGunBonusMult: 1.3,
+    },
+  },
   WOODS_SHOTGUN_AUTO_RANGE: 175,
   EXTRACTION_PANIC_SEC: 10,
   CLOSE_CALL_SEC: 3,
@@ -251,4 +276,56 @@ export function computeAccountLevelMonsterScaling(rawAccountLevel: number): Acco
     siegeArmorDr: Math.round(siegeArmorDr * 1000) / 1000,
   };
 }
+
+export interface AccountZombieScaling {
+  readonly accountLevel: number;
+  /** Smoothly scales Stalker & Brute HP across Player Account Lv.1-30 */
+  readonly hpMult: number;
+  /** Smoothly scales Stalker & Brute melee/door damage across Lv.1-30 */
+  readonly dmgMult: number;
+  /** Subtle speed ramp across Lv.1-30 */
+  readonly spdMult: number;
+}
+
+/**
+ * Computes smooth Player Account Level (Lv.1–30) Zombie survivability & threat scaling:
+ * - Lv.1–4: Tough enough to survive multiple shots and force Dodges/Sound Ripples or Brute teamwork.
+ * - Lv.5–10: Ramps alongside upgraded Shotguns, Rifles, and Overclocked Turrets.
+ * - Lv.11–30: Concave endgame escalation keeping both Stalkers and Brutes genuinely lethal.
+ */
+export function computeAccountLevelZombieScaling(rawAccountLevel: number): AccountZombieScaling {
+  const lv = Number.isFinite(rawAccountLevel)
+    ? Math.max(1, Math.min(30, Math.round(rawAccountLevel)))
+    : 1;
+
+  let hpMult: number;
+  let dmgMult: number;
+  let spdMult: number;
+
+  if (lv <= 4) {
+    const t = (lv - 1) / 3;
+    hpMult = 1.0 + t * 0.24; // 1.00 -> 1.24
+    dmgMult = 1.0 + t * 0.15; // 1.00 -> 1.15
+    spdMult = 1.0 + t * 0.04; // 1.00 -> 1.04
+  } else if (lv <= 10) {
+    const t = (lv - 4) / 6;
+    hpMult = 1.24 + t * 0.61; // 1.24 -> 1.85
+    dmgMult = 1.15 + t * 0.23; // 1.15 -> 1.38
+    spdMult = 1.04 + t * 0.05; // 1.04 -> 1.09
+  } else {
+    const t = (lv - 10) / 20;
+    const curve = Math.pow(t, 0.9);
+    hpMult = 1.85 + curve * 1.3; // 1.85 -> 3.15
+    dmgMult = 1.38 + curve * 0.47; // 1.38 -> 1.85
+    spdMult = 1.09 + curve * 0.07; // 1.09 -> 1.16
+  }
+
+  return {
+    accountLevel: lv,
+    hpMult: Math.round(hpMult * 1000) / 1000,
+    dmgMult: Math.round(dmgMult * 1000) / 1000,
+    spdMult: Math.round(spdMult * 1000) / 1000,
+  };
+}
+
 

@@ -185,7 +185,6 @@ export default function App() {
 
   const [screen, setScreen] = useState<ScreenState>('TITLE');
   const [muted, setMuted] = useState(false);
-  const [scoutActive, setScoutActive] = useState(false);
   const [banner, setBanner] = useState<{ text: string; tone: BannerTone } | null>(null);
   const [eventFeed, setEventFeed] = useState<{ text: string; tone: EventFeedTone } | null>(null);
   const [hud, setHud] = useState<HudSnapshot | null>(null);
@@ -333,7 +332,6 @@ export default function App() {
       },
       onBanner: (text, tone) => showBanner(text, tone),
       onEventFeed: (text, tone) => showEventFeed(text, tone),
-      onScoutChange: (active) => setScoutActive(active),
       onMatchEnd: (result) => {
         const playerSurv = runtimeRef.current?.engine.getPlayerSurvivor();
         const matchEmeralds =
@@ -553,32 +551,8 @@ export default function App() {
     runtimeRef.current?.setPreviewBuildKind(kind);
   }, []);
 
-  const handleToggleScout = useCallback(() => {
-    runtimeRef.current?.toggleScoutMode();
-  }, []);
-
-  const handleScoutZoomIn = useCallback(() => {
-    runtimeRef.current?.zoomScoutBy(0.2);
-  }, []);
-
-  const handleScoutZoomOut = useCallback(() => {
-    runtimeRef.current?.zoomScoutBy(-0.2);
-  }, []);
-
-  const handleScoutFit = useCallback(() => {
-    runtimeRef.current?.fitScoutOverview();
-  }, []);
-
-  const handleEyeDrag = useCallback((dragging: boolean, normDx = 0, normDy = 0) => {
-    runtimeRef.current?.setEyeDrag(dragging, normDx, normDy);
-  }, []);
-
   const handleAttachMinimap = useCallback((canvas: HTMLCanvasElement | null) => {
     runtimeRef.current?.attachMinimap(canvas);
-  }, []);
-
-  const handleJumpMinimap = useCallback((nx: number, ny: number) => {
-    runtimeRef.current?.jumpToMinimap(nx, ny);
   }, []);
 
   // ── 4-Level In-Match Black Market Progression & Dual-Currency Shop Handlers ──
@@ -889,7 +863,6 @@ export default function App() {
           playerHp={playerVitals?.hp}
           playerMaxHp={playerVitals?.maxHp}
           muted={muted}
-          scoutActive={scoutActive}
           banner={banner}
           eventFeed={eventFeed}
           blackMarketState={bmState}
@@ -901,13 +874,7 @@ export default function App() {
           onDispatch={handleDispatch}
           onCloseDrawer={handleCloseDrawer}
           onPreviewBuildKind={handlePreviewBuildKind}
-          onToggleScout={handleToggleScout}
-          onScoutZoomIn={handleScoutZoomIn}
-          onScoutZoomOut={handleScoutZoomOut}
-          onScoutFit={handleScoutFit}
-          onEyeDrag={handleEyeDrag}
           onAttachMinimap={handleAttachMinimap}
-          onJumpMinimap={handleJumpMinimap}
         />
       )}
 

@@ -223,3 +223,96 @@ export function drawHorrorScreenOverlays(
   ctx.rotate(ang); ctx.strokeStyle = isPanic ? '#fb7185' : '#fde047'; ctx.lineWidth = 1.5;
   ctx.beginPath(); ctx.moveTo(8, 0); ctx.lineTo(-5, -5); ctx.lineTo(-5, 5); ctx.closePath(); ctx.stroke(); ctx.restore();
 }
+
+export function drawScreenEdgeSosIndicators(
+  ctx: CanvasRenderingContext2D,
+  mode: GameMode,
+  t: number,
+  pSurv: Survivor | null | undefined,
+  rooms: readonly Room[],
+  cam: CameraState,
+): void {
+  if (mode !== 'PLAYING' || !pSurv?.alive) return;
+  const vw = Config.VIEW_W;
+  const vh = Config.VIEW_H;
+  const cx = vw * 0.5;
+  const cy = vh * 0.5;
+  const minX = 24;
+  const maxX = vw - 24;
+  const minY = 104;
+  const maxY = vh - 112;
+
+  for (let i = 0; i < rooms.length; i++) {
+    const r = rooms[i];
+    const sosT = r.sosActiveT ?? 0;
+    if (sosT <= 0 || r.doorBroken || r.isRuined || r.ownerId === null || r.id === pSurv.roomId) {
+      continue;
+    }
+
+    const rx = r.x + r.w * 0.5;
+    const ry = r.y + r.h * 0.5;
+    const sx = (rx - cam.x) * cam.zoom + cx;
+    const sy = (ry - cam.y) * cam.zoom + cy;
+
+    if (sx >= minX + 18 && sx <= maxX - 18 && sy >= minY + 18 && sy <= maxY - 18) {
+      continue;
+    }
+
+    const dx = sx - cx;
+    const dy = sy - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) continue;
+    const ux = dx / dist;
+    const uy = dy / dist;
+
+    let tEdge = Infinity;
+    if (ux > 1e-4) tEdge = Math.min(tEdge, (maxX - cx) / ux);
+    else if (ux < -1e-4) tEdge = Math.min(tEdge, (minX - cx) / ux);
+    if (uy > 1e-4) tEdge = Math.min(tEdge, (maxY - cy) / uy);
+    else if (uy < -1e-4) tEdge = Math.min(tEdge, (minY - cy) / uy);
+    if (!Number.isFinite(tEdge)) continue;
+
+    const ix = cx + ux * tEdge;
+    const iy = cy + uy * tEdge;
+    const ang = Math.atan2(dy, dx);
+
+    const fadeTail = Math.min(1, sosT / 0.85);
+    const pulse = 0.52 + 0.38 * Math.sin(t * 7.5 + i * 1.1);
+    const alpha = Math.max(0.16, Math.min(0.88, fadeTail * pulse));
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    ctx.save();
+    ctx.translate(ix, iy);
+    ctx.rotate(ang);
+    ctx.fillStyle = 'rgba(225, 29, 72, 0.28)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 14, 0, 6.283);
+    ctx.fill();
+
+    ctx.fillStyle = '#fb7185';
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(9, 0);
+    ctx.lineTo(-5, -6);
+    ctx.lineTo(-2.2, 0);
+    ctx.lineTo(-5, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    const lx = ix - ux * 19;
+    const ly = iy - uy * 19 + 3;
+    ctx.font = 'bold 8.5px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#090d16';
+    ctx.fillText('SOS', lx + 0.8, ly + 0.8);
+    ctx.fillStyle = '#fecdd3';
+    ctx.fillText('SOS', lx, ly);
+
+    ctx.restore();
+  }
+}

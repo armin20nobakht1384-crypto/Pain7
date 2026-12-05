@@ -298,6 +298,8 @@ export interface WoodsEmerald {
   pulseSeed: number;
 }
 
+export type ZombieArchetype = 'stalker' | 'brute';
+
 export interface WoodlandZombie {
   id: number;
   x: number;
@@ -314,6 +316,15 @@ export interface WoodlandZombie {
   homeX: number;
   homeY: number;
   alive: boolean;
+  archetype?: ZombieArchetype;
+  armorDr?: number;
+  stunT?: number;
+  slowT?: number;
+  slowPct?: number;
+  ambushActive?: boolean;
+  aggroNoiseT?: number;
+  noiseTargetX?: number;
+  noiseTargetY?: number;
   aimAngle?: number;
   weaponVariant?: 0 | 1 | 2;
   atkPhase?: EnemyAtkPhase;
@@ -438,6 +449,10 @@ export interface Monster {
   playerTargetCooldownT?: number;
   /** Bitmask tracking one-time HP threshold spoil drops (75% = 1, 50% = 2, 25% = 4) */
   hpSpoilsCrossedMask?: number;
+  /** Internal hidden AI Director sawtooth speed multiplier (never displayed in UI) */
+  directorSpeedMult?: number;
+  /** Internal hidden AI Director surge flag for subtle distant growl audio cues */
+  directorSurge?: boolean;
 }
 
 export type MonsterEvoId = 'emp_roar' | 'trap_stalker' | 'siege_breaker' | 'phantom_step';
@@ -677,6 +692,9 @@ export type GameCommand =
       investigateX?: number;
       investigateY?: number;
       spottedPlayer?: boolean;
+      directorSpeedMult?: number;
+      directorSurge?: boolean;
+      directorLootLuck?: number;
     };
 
 export type CommandDispatcher = (actorId: string, cmd: GameCommand) => void;

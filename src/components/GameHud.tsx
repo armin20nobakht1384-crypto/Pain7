@@ -16,7 +16,6 @@ import {
   CrosshairIcon,
   DoorIcon,
   DroneIcon,
-  EyeIcon,
   FrostIcon,
   PauseIcon,
   PrinterIcon,
@@ -173,7 +172,6 @@ interface GameHudProps {
   playerHp?: number;
   playerMaxHp?: number;
   muted: boolean;
-  scoutActive: boolean;
   banner: { text: string; tone: BannerTone } | null;
   eventFeed: { text: string; tone: EventFeedTone } | null;
   blackMarketState: InMatchBlackMarketState;
@@ -185,13 +183,7 @@ interface GameHudProps {
   onDispatch: (cmd: GameCommand) => void;
   onCloseDrawer: () => void;
   onPreviewBuildKind: (kind: BuildingKind | null) => void;
-  onToggleScout: () => void;
-  onScoutZoomIn: () => void;
-  onScoutZoomOut: () => void;
-  onScoutFit: () => void;
-  onEyeDrag: (dragging: boolean, normDx?: number, normDy?: number) => void;
   onAttachMinimap: (canvas: HTMLCanvasElement | null) => void;
-  onJumpMinimap: (nx: number, ny: number) => void;
 }
 
 function renderStructureIcon(icon?: DrawerActionItem['icon']) {
@@ -401,7 +393,6 @@ export function GameHud({
   playerHp,
   playerMaxHp,
   muted,
-  scoutActive,
   banner,
   eventFeed,
   blackMarketState,
@@ -413,20 +404,9 @@ export function GameHud({
   onDispatch,
   onCloseDrawer,
   onPreviewBuildKind,
-  onToggleScout,
-  onScoutZoomIn,
-  onScoutZoomOut,
-  onScoutFit,
-  onEyeDrag,
   onAttachMinimap,
-  onJumpMinimap,
 }: GameHudProps) {
-  const eyeStateRef = useRef<{
-    pid: number | null;
-    sx: number;
-    sy: number;
-    moved: boolean;
-  }>({ pid: null, sx: 0, sy: 0, moved: false });
+  const [showDebugMap, setShowDebugMap] = useState(false);
 
   // 280ms mobile ghost-click guard: prevents delayed synthetic clicks after pointerup from
   // hitting freshly mounted drawer build/action buttons and auto-placing a Turret or Printer.
@@ -514,39 +494,6 @@ export function GameHud({
   const isDrawerGuarded = () =>
     drawerOpenedAtRef.current > 0 &&
     performance.now() - drawerOpenedAtRef.current < Config.DRAWER_INPUT_GUARD_MS;
-
-  const handleEyeDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    eyeStateRef.current = {
-      pid: e.pointerId,
-      sx: e.clientX,
-      sy: e.clientY,
-      moved: false,
-    };
-  };
-
-  const handleEyeMove = (e: React.PointerEvent<HTMLButtonElement>) => {
-    const st = eyeStateRef.current;
-    if (e.pointerId !== st.pid) return;
-    const dx = e.clientX - st.sx;
-    const dy = e.clientY - st.sy;
-    if (Math.hypot(dx, dy) > 8) {
-      st.moved = true;
-      onEyeDrag(true, dx / 36, dy / 36);
-    }
-  };
-
-  const handleEyeEnd = (e: React.PointerEvent<HTMLButtonElement>) => {
-    const st = eyeStateRef.current;
-    if (e.pointerId !== st.pid) return;
-    st.pid = null;
-    onEyeDrag(false, 0, 0);
-    if (!st.moved) {
-      onToggleScout();
-    }
-    e.currentTarget.blur();
-  };
 
   const phaseStyle =
     hud.phase === 'PREP'
@@ -650,8 +597,28 @@ export function GameHud({
 
           <span className="w-px h-4 bg-white/12 shrink-0" aria-hidden="true" />
 
-          {/* Audio & Pause Controls */}
+          {/* Debug Map Toggle + Audio & Pause Controls */}
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="debug-map-toggle"
+              aria-label={showDebugMap ? 'Hide Debug Minimap' : 'Show Debug Minimap'}
+              aria-pressed={showDebugMap}
+              title="Toggle Debug Minimap"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                setShowDebugMap((prev) => !prev);
+                e.currentTarget.blur();
+              }}
+              className={`h-7 px-1.5 rounded-lg border text-[8.5px] font-black font-mono tracking-wider flex items-center justify-center cursor-pointer active:scale-95 transition-colors ${
+                showDebugMap
+                  ? 'bg-amber-500/20 border-amber-400/70 text-amber-200'
+                  : 'bg-white/6 hover:bg-white/12 border-white/12 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              MAP
+            </button>
             <button
               type="button"
               tabIndex={-1}
@@ -716,26 +683,6 @@ export function GameHud({
                   <span className="text-[10.5px] leading-none" aria-hidden="true">💎</span>
                   <span>{surv.emeralds}</span>
                 </div>
-              </div>
-            )}
-
-            {scoutActive && (
-              <div
-                data-testid="scout-banner"
-                className="pointer-events-auto flex items-center gap-1.5 bg-[#3d2807]/95 border border-[#f5b942] text-amber-100 rounded-lg px-2 py-1 text-[9.5px] font-extrabold tracking-wide shadow-[0_4px_14px_rgba(0,0,0,0.65)] max-w-full"
-              >
-                <span className="whitespace-nowrap">SCOUT MODE • DRAG &amp; PINCH</span>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    onToggleScout();
-                    e.currentTarget.blur();
-                  }}
-                  className="px-1.5 py-0.5 rounded bg-[#f5b942] text-slate-950 text-[8.5px] font-black uppercase tracking-wider shrink-0 cursor-pointer"
-                >
-                  Return
-                </button>
               </div>
             )}
 
@@ -846,86 +793,13 @@ export function GameHud({
             )}
           </div>
 
-          {/* Right Edge: Compact Tactical Minimap with clear breathing room */}
-          <div className="shrink-0 mt-0.5">
-            <Minimap
-              onAttachCanvas={onAttachMinimap}
-              onJumpToNormalized={onJumpMinimap}
-            />
-          </div>
+          {/* Right Edge: Developer Debug Minimap (hidden by default; toggled via MAP button) */}
+          {showDebugMap && (
+            <div className="shrink-0 mt-0.5">
+              <Minimap onAttachCanvas={onAttachMinimap} />
+            </div>
+          )}
         </div>
-      </div>
-
-      {/* RIGHT EDGE: EYE ICON (LOOK/BACK) + FLOATING SCOUT ZOOM CONTROLS (zero overlap with Minimap or bottom dock) */}
-      <div className="pointer-events-none absolute right-2.5 top-[55%] -translate-y-1/2 z-18 flex flex-col items-center gap-1.5">
-        <button
-          type="button"
-          tabIndex={-1}
-          data-testid="eye-pad"
-          aria-label={scoutActive ? 'Exit Scout Mode' : 'Scout Map — Hold & Drag or Tap'}
-          title="Hold & Drag or Tap to Scout Map (E)"
-          onPointerDown={handleEyeDown}
-          onPointerMove={handleEyeMove}
-          onPointerUp={handleEyeEnd}
-          onPointerCancel={handleEyeEnd}
-          className={`pointer-events-auto touch-none w-[46px] h-[46px] rounded-full flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors shadow-[0_6px_18px_rgba(0,0,0,0.72)] ${
-            scoutActive
-              ? 'bg-[#2a1c06]/95 border-2 border-[#f5b942] text-amber-200 shadow-[0_0_18px_rgba(245,185,66,0.55)]'
-              : 'bg-[#101829]/95 border-2 border-slate-400/45 text-slate-200 hover:border-slate-300/70'
-          }`}
-        >
-          <EyeIcon className="w-4 h-4" />
-          <span className="text-[7.5px] font-black tracking-[0.1em] leading-none">
-            {scoutActive ? 'BACK' : 'LOOK'}
-          </span>
-        </button>
-
-        {scoutActive && (
-          <div
-            data-testid="scout-zoom-controls"
-            className="pointer-events-auto flex flex-col items-center gap-1"
-          >
-            <button
-              type="button"
-              tabIndex={-1}
-              data-testid="scout-zoom-in"
-              aria-label="Zoom In"
-              onClick={(e) => {
-                onScoutZoomIn();
-                e.currentTarget.blur();
-              }}
-              className="w-8 h-8 rounded-full bg-[#101829]/95 border border-amber-400/60 text-amber-100 hover:border-amber-300 text-base font-black leading-none flex items-center justify-center cursor-pointer active:scale-92 transition-transform shadow-[0_4px_14px_rgba(0,0,0,0.7)]"
-            >
-              +
-            </button>
-            <button
-              type="button"
-              tabIndex={-1}
-              data-testid="scout-zoom-out"
-              aria-label="Zoom Out"
-              onClick={(e) => {
-                onScoutZoomOut();
-                e.currentTarget.blur();
-              }}
-              className="w-8 h-8 rounded-full bg-[#101829]/95 border border-amber-400/60 text-amber-100 hover:border-amber-300 text-base font-black leading-none flex items-center justify-center cursor-pointer active:scale-92 transition-transform shadow-[0_4px_14px_rgba(0,0,0,0.7)]"
-            >
-              −
-            </button>
-            <button
-              type="button"
-              tabIndex={-1}
-              data-testid="scout-zoom-fit"
-              aria-label="Fit Full Map Overview"
-              onClick={(e) => {
-                onScoutFit();
-                e.currentTarget.blur();
-              }}
-              className="w-8 h-8 rounded-full bg-[#2a1c06]/95 border border-[#f5b942] text-amber-200 hover:text-white text-[8.5px] font-black tracking-wider leading-none flex items-center justify-center cursor-pointer active:scale-92 transition-transform shadow-[0_4px_14px_rgba(0,0,0,0.7)]"
-            >
-              FIT
-            </button>
-          </div>
-        )}
       </div>
 
       {/* BOTTOM DOCK: CONTEXT DRAWER + SURVIVOR ACTION BAR */}

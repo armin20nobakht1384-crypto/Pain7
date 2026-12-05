@@ -9,12 +9,12 @@ import {
 import { GridNav } from './nav';
 import {
   drawBloodBaitVfx, drawHorrorScreenOverlays, drawMonsterAfterimages,
-  drawMonsterAuras, drawMonsterFallbackPrepLabel, drawRoomOverlays, drawScoutViewfinder,
-  drawSummoningCircleVfx, drawVirtualJoystick, isCircleInFrustum,
-  isRectInFrustum, type CameraFrustum,
+  drawMonsterAuras, drawMonsterFallbackPrepLabel, drawRoomOverlays,
+  drawScreenEdgeSosIndicators, drawSummoningCircleVfx, drawVirtualJoystick,
+  isCircleInFrustum, isRectInFrustum, type CameraFrustum,
 } from './rendererVfx';
 import { computeDuskNightFactor } from './worldGeometry';
-import type { BuildingKind, CameraState, FloorStyle, JoystickState, Monster, Room, Survivor, Vec2 } from './types';
+import type { BuildingKind, CameraState, FloorStyle, ForestShrine, JoystickState, Monster, Room, Survivor, Vec2 } from './types';
 import { accountStorageService } from '../services/accountStorage';
 
 const DASH_8_8: number[] = [8, 8];
@@ -34,6 +34,8 @@ export function clampScoutZoom(zoom: number): number {
 export const MAX_SHADOW_OVERLAY_ALPHA = 0.88;
 export const MIN_VISION_RADIUS_PX = 80;
 export const MAX_VISION_RADIUS_PX = 110;
+export const CLEAR_VISION_HALO_RADIUS_PX = 142;
+export const NIGHT_OWL_VISION_HALO_RADIUS_PX = 162;
 
 export interface VisibilityOverlayParams {
   readonly active: boolean;
@@ -46,8 +48,8 @@ export interface VisibilityOverlayParams {
 
 /**
  * Pure, testable visibility safeguard for NIGHT and BLACKOUT overlays:
- * - Guarantees a personal vision radius of 80-110px around the player.
- * - Guarantees furthest shadow opacity NEVER exceeds 88% (0.88), preventing 100% blinding darkness.
+ * - Guarantees a medium-close personal vision radius of 80-110px around the player.
+ * - Deepens outer mansion & forest darkness (~83-88%) while NEVER exceeding 88% alpha.
  */
 export function computeVisibilityOverlayParams(
   isBlackout: boolean,
@@ -69,17 +71,17 @@ export function computeVisibilityOverlayParams(
     };
   }
   const flicker = isBlackout ? Math.sin(time * 16) * 2.0 + Math.sin(time * 27) * 1.2 : 0;
-  const baseRadius = isBlackout ? (hasNightOwl ? 106 : 92) : hasNightOwl ? 110 : 104;
+  const baseRadius = isBlackout ? (hasNightOwl ? 104 : 88) : hasNightOwl ? 110 : 100;
   const scaled = (baseRadius + flicker) * Math.max(0.85, Math.min(1.15, camZoom));
   const outerRadius = Math.max(MIN_VISION_RADIUS_PX, Math.min(MAX_VISION_RADIUS_PX, scaled));
-  const innerRadius = Math.max(36, outerRadius * 0.48);
-  const nightAlpha = 0.52 * effectiveNight;
-  const maxAlpha = Math.min(MAX_SHADOW_OVERLAY_ALPHA, isBlackout ? 0.86 : nightAlpha);
+  const innerRadius = Math.max(40, outerRadius * 0.5);
+  const nightAlpha = 0.83 * effectiveNight;
+  const maxAlpha = Math.min(MAX_SHADOW_OVERLAY_ALPHA, isBlackout ? 0.88 : nightAlpha);
   const rimColor = isBlackout
     ? hasNightOwl
-      ? 'rgba(56,189,248,0.24)'
-      : 'rgba(168,85,247,0.22)'
-    : 'rgba(148,163,184,0.12)';
+      ? 'rgba(56,189,248,0.22)'
+      : 'rgba(168,85,247,0.20)'
+    : 'rgba(148,163,184,0.10)';
   return {
     active: true,
     isBlackout,
@@ -88,6 +90,40 @@ export function computeVisibilityOverlayParams(
     maxAlpha,
     rimColor,
   };
+}
+
+export function isEnemyInClearVisionHalo(
+  enemyX: number,
+  enemyY: number,
+  playerX: number,
+  playerY: number,
+  hasNightOwl: boolean,
+  shrines?: readonly ForestShrine[],
+): boolean {
+  const revealR = hasNightOwl ? NIGHT_OWL_VISION_HALO_RADIUS_PX : CLEAR_VISION_HALO_RADIUS_PX;
+  const dx = enemyX - playerX;
+  const dy = enemyY - playerY;
+  if (dx * dx + dy * dy <= revealR * revealR) return true;
+  if (shrines) {
+    const shrineSq = SHRINE_LIGHT_RADIUS * SHRINE_LIGHT_RADIUS;
+    for (let i = 0; i < shrines.length; i++) {
+      const sh = shrines[i];
+      if (sh.litT <= 0) continue;
+      const sdx = enemyX - sh.x;
+      const sdy = enemyY - sh.y;
+      if (sdx * sdx + sdy * sdy <= shrineSq) return true;
+    }
+  }
+  return false;
+}
+
+export function computeRoomFlickerDimFactor(flickerRemainingSec: number): number {
+  if (flickerRemainingSec <= 0) return 0;
+  const u = Math.max(0, Math.min(1, 1 - flickerRemainingSec / 1.2));
+  if (u >= 0.06 && u <= 0.2) return 0.92;
+  if (u >= 0.3 && u <= 0.48) return 1.0;
+  if (u >= 0.62 && u <= 0.78) return 0.76;
+  return 0.16;
 }
 
 export function clampCameraBounds(x: number, y: number, zoom: number): Vec2 {
@@ -127,6 +163,9 @@ export class Renderer25D {
   private monsterHeading = 0;
   private lastSiegeHitCount = 0;
   private siegeShakeT = 0;
+  private roomFlickerT = 0;
+  private roomFlickerCooldown = 0;
+  private wasMonsterNearPlayerDoor = false;
 
   constructor(canvas: HTMLCanvasElement, engine: GameEngine, _assets: AssetManager, nav: GridNav) {
     this.canvas = canvas;
@@ -181,17 +220,13 @@ export class Renderer25D {
   }
 
   updateCam(dt: number): void {
-    const desired = this.cam.scoutMode ? this.cam.targetZoom : Config.CAM_ZOOM;
+    const desired = Config.CAM_ZOOM;
     this.cam.zoom += (desired - this.cam.zoom) * (1 - Math.exp(-10 * dt));
     if (Math.abs(desired - this.cam.zoom) < 0.001) this.cam.zoom = desired;
     if (this.engine.mode === 'TITLE' || this.engine.mode === 'MATCHMAKING') {
       this.cam.x = Config.CENTER_X + Math.sin(this.engine.time * 0.35) * 45;
       this.cam.y = Config.CENTER_Y + Math.cos(this.engine.time * 0.28) * 65;
-    } else if (this.cam.eyeDragging) {
-      const z = Math.max(0.55, this.cam.zoom);
-      this.cam.x += (this.cam.panVx / z) * dt;
-      this.cam.y += (this.cam.panVy / z) * dt;
-    } else if (!this.cam.scoutMode) {
+    } else {
       const target = this.engine.getPlayer();
       if (target) {
         const lerp = 1 - Math.exp(-7.5 * dt);
@@ -200,6 +235,9 @@ export class Renderer25D {
       }
     }
     if (this.siegeShakeT > 0) this.siegeShakeT = Math.max(0, this.siegeShakeT - dt);
+    if (this.roomFlickerT > 0) this.roomFlickerT = Math.max(0, this.roomFlickerT - dt);
+    if (this.roomFlickerCooldown > 0) this.roomFlickerCooldown = Math.max(0, this.roomFlickerCooldown - dt);
+
     const m = this.engine.monster;
     if (m) {
       if (m.siegeHitCount !== this.lastSiegeHitCount) {
@@ -212,6 +250,34 @@ export class Renderer25D {
       this.lastSiegeHitCount = 0;
       this.siegeShakeT = 0;
     }
+
+    const pSurv = this.engine.getPlayerSurvivor();
+    if (
+      this.engine.mode === 'PLAYING' &&
+      this.engine.phase === 'NIGHT' &&
+      pSurv?.alive &&
+      pSurv.roomId !== null &&
+      this.engine.inOwnRoom(pSurv) &&
+      m &&
+      m.hp > 0
+    ) {
+      const rm = this.engine.rooms[pSurv.roomId];
+      if (rm && !rm.doorBroken && rm.powerCutT <= 0) {
+        const doorDist = Math.hypot(m.x - rm.door.outX, m.y - rm.door.outY);
+        const nearDoor = doorDist <= 210;
+        const windupAtDoor = doorDist <= 105 && m.atkPhase === 'windup';
+        if (((nearDoor && !this.wasMonsterNearPlayerDoor) || windupAtDoor) && this.roomFlickerCooldown <= 0) {
+          this.roomFlickerT = 1.2;
+          this.roomFlickerCooldown = 3.8;
+        }
+        this.wasMonsterNearPlayerDoor = nearDoor;
+      } else {
+        this.wasMonsterNearPlayerDoor = false;
+      }
+    } else {
+      this.wasMonsterNearPlayerDoor = false;
+    }
+
     this.clampCam();
   }
 
@@ -273,6 +339,7 @@ export class Renderer25D {
 
     drawHorrorScreenOverlays(ctx, this.engine.mode, this.engine.phase, this.engine.phaseTimer, this.engine.time, this.engine.playerRole, this.engine.dangerIntensity, this.engine.doorThreatFlash, this.engine.nightfallAlert, null, null, this.engine.monster, pSurv, Boolean(pSurv && this.engine.inOwnRoom(pSurv)), this.engine.rooms, this.cam);
     this.drawBlackoutOverlay(ctx, pSurv, shkX, shkY);
+    this.drawDarknessGlowingEyes(ctx, f, pSurv, shkX, shkY);
     this.drawBloodMoonOverlay(ctx);
     if (this.engine.perfectDodgeFlash > 0.01) {
       const pf = Math.min(1, this.engine.perfectDodgeFlash);
@@ -289,9 +356,24 @@ export class Renderer25D {
       ctx.fillRect(0, 0, vw, vh);
       ctx.restore();
     }
-    if (this.cam.scoutMode || this.cam.eyeDragging) drawScoutViewfinder(ctx);
+    drawScreenEdgeSosIndicators(ctx, this.engine.mode, this.engine.time, pSurv, this.engine.rooms, this.cam);
     if (this.joy.active) drawVirtualJoystick(ctx, this.joy);
     ctx.restore();
+  }
+
+  private isDarknessActive(): boolean {
+    if (this.engine.mode !== 'PLAYING') return false;
+    const m = this.engine.monster;
+    const isBlackout = Boolean((m && m.blackoutT > 0) || this.engine.mapBlackoutTimer > 0);
+    const duskFactor = computeDuskNightFactor(this.engine.phase, this.engine.phaseTimer);
+    return isBlackout || this.engine.phase === 'NIGHT' || duskFactor >= 0.45;
+  }
+
+  private isEntityInClearVision(wx: number, wy: number, pSurv: Survivor | null): boolean {
+    if (!this.isDarknessActive()) return true;
+    if (!pSurv || !pSurv.alive) return true;
+    const hasNightOwl = accountStorageService.getProfile().equippedSurvivorPerk === 'night_owl';
+    return isEnemyInClearVisionHalo(wx, wy, pSurv.x, pSurv.y, hasNightOwl, this.engine.forestShrines);
   }
 
   private drawFloorAndWalls(ctx: CanvasRenderingContext2D, f: CameraFrustum): void {
@@ -814,48 +896,57 @@ export class Renderer25D {
     const raidMap = this.engine.raidZombies;
     const t = this.engine.time;
     const pulse = 0.5 + 0.5 * Math.sin(t * 10);
+    const pSurv = this.engine.getPlayerSurvivor();
 
     for (let i = 0; i < zombies.length; i++) {
       const z = zombies[i];
-      if (!z.alive || !isCircleInFrustum(z.x, z.y, z.radius + 52, f)) continue;
+      if (!z.alive || !isCircleInFrustum(z.x, z.y, z.radius + 58, f)) continue;
+      if (!this.isEntityInClearVision(z.x, z.y, pSurv)) continue;
       const raid = raidMap.get(z.id);
       const isRaid = Boolean(raid);
+      const isBrute = (z.archetype ?? raid?.archetype) === 'brute';
       const r = z.radius;
       const isWindup = z.atkPhase === 'windup';
       const isStrike = z.atkPhase === 'strike';
-      const windupDur = Math.max(0.08, z.atkWindupDur ?? 0.44);
+      const windupDur = Math.max(0.08, z.atkWindupDur ?? (isBrute ? 0.64 : 0.3));
       const windupP = isWindup ? 1 - Math.max(0, Math.min(1, (z.atkPhaseT ?? 0) / windupDur)) : 0;
       const heading = isWindup || isStrike ? (z.atkHeading ?? z.aimAngle ?? (z.facing >= 0 ? 0 : Math.PI)) : (z.aimAngle ?? (z.facing >= 0 ? 0 : Math.PI));
 
-      // 1. Readable Ground Smash Telegraph Cone during Wind-Up
+      // 1. Readable Ground Smash Telegraph Cone during Wind-Up (wider, heavier crimson-amber cone for Brutes!)
       if (isWindup) {
-        const coneR = 44;
-        const halfSpread = 0.9;
+        const coneR = isBrute ? 56 : 40;
+        const halfSpread = isBrute ? 1.04 : 0.86;
         const flashSoon = windupP > 0.72;
         ctx.save();
         ctx.translate(z.x, z.y);
-        // Outer danger perimeter
-        ctx.fillStyle = flashSoon
-          ? 'rgba(249, 115, 22, 0.24)'
-          : 'rgba(217, 119, 6, 0.14)';
+        ctx.fillStyle = isBrute
+          ? flashSoon
+            ? 'rgba(244, 63, 94, 0.28)'
+            : 'rgba(234, 88, 12, 0.16)'
+          : flashSoon
+            ? 'rgba(249, 115, 22, 0.22)'
+            : 'rgba(217, 119, 6, 0.13)';
         ctx.beginPath();
         ctx.moveTo(0, 0);
         ctx.arc(0, 0, coneR, heading - halfSpread, heading + halfSpread);
         ctx.closePath();
         ctx.fill();
 
-        // Filling inner impact wedge (fills outward to coneR right as blow lands!)
-        ctx.fillStyle = flashSoon
-          ? 'rgba(239, 68, 68, 0.44)'
-          : 'rgba(245, 158, 11, 0.34)';
+        ctx.fillStyle = isBrute
+          ? flashSoon
+            ? 'rgba(251, 113, 133, 0.48)'
+            : 'rgba(249, 115, 22, 0.36)'
+          : flashSoon
+            ? 'rgba(239, 68, 68, 0.40)'
+            : 'rgba(245, 158, 11, 0.30)';
         ctx.beginPath();
         ctx.moveTo(0, 0);
         ctx.arc(0, 0, Math.max(6, coneR * windupP), heading - halfSpread, heading + halfSpread);
         ctx.closePath();
         ctx.fill();
 
-        ctx.strokeStyle = flashSoon ? '#fef08a' : '#f59e0b';
-        ctx.lineWidth = flashSoon ? 2.1 : 1.4;
+        ctx.strokeStyle = isBrute ? (flashSoon ? '#fff1f2' : '#fb923c') : flashSoon ? '#fef08a' : '#f59e0b';
+        ctx.lineWidth = isBrute ? (flashSoon ? 2.5 : 1.7) : flashSoon ? 1.9 : 1.3;
         ctx.beginPath();
         ctx.moveTo(0, 0);
         ctx.arc(0, 0, coneR, heading - halfSpread, heading + halfSpread);
@@ -868,181 +959,319 @@ export class Renderer25D {
       const zy = z.y + (z.lungeY ?? 0) * 0.45;
       const stride = Math.sin(z.walkPhase);
       const isHit = z.hitT > 0;
-      const variant = z.weaponVariant ?? (isRaid ? 2 : 0);
+      const isStunned = (z.stunT ?? 0) > 0;
+      const isSlowed = (z.slowT ?? 0) > 0;
 
-      // Raid attacking-door urgency ring
-      if (raid?.attackingDoor) {
-        ctx.lineWidth = 1.5;
-        ctx.strokeStyle = '#f43f5e';
+      // Frost slow & Raid attacking-door urgency ring
+      if (isSlowed) {
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
         ctx.beginPath();
-        ctx.arc(zx, zy, r + 3 + pulse * 3, 0, TWO_PI);
+        ctx.arc(zx, zy, r + 4, 0, TWO_PI);
+        ctx.stroke();
+      }
+      if (raid?.attackingDoor) {
+        ctx.lineWidth = isBrute ? 2.0 : 1.5;
+        ctx.strokeStyle = isBrute ? '#fb7185' : '#f43f5e';
+        ctx.beginPath();
+        ctx.arc(zx, zy, r + (isBrute ? 5 : 3) + pulse * 3, 0, TWO_PI);
         ctx.stroke();
         ctx.lineWidth = 1;
       }
 
-      // 2. Procedural Top-Down Weaponized Zombie Silhouette
+      // 2. Distinct Procedural Top-Down Archetype Silhouettes (Brute vs Stalker)
       ctx.save();
       ctx.translate(zx, zy);
-      ctx.rotate(heading + stride * 0.08);
+      ctx.rotate(heading + stride * (isBrute ? 0.05 : 0.1));
 
-      // Ground contact shadow
-      ctx.fillStyle = 'rgba(2, 6, 23, 0.48)';
-      ctx.beginPath();
-      ctx.ellipse(-1, 1.5, r * 0.92, r * 1.05, 0, 0, TWO_PI);
-      ctx.fill();
-
-      // Shambling feet
-      const footOff = stride * 3.8;
-      ctx.fillStyle = isHit ? '#ffffff' : '#1a2e05';
-      ctx.beginPath();
-      ctx.ellipse(footOff, -r * 0.42, 3.2, 2.1, 0, 0, TWO_PI);
-      ctx.ellipse(-footOff, r * 0.42, 3.2, 2.1, 0, 0, TWO_PI);
-      ctx.fill();
-
-      // Hunched ragged shoulders & torso
-      ctx.fillStyle = isHit ? '#ffffff' : isRaid ? '#3f6212' : '#4d7c0f';
-      ctx.strokeStyle = isRaid ? '#fb7185' : '#090d16';
-      ctx.lineWidth = isRaid ? 1.5 : 1.2;
-      this.roundedRectPath(ctx, -r * 0.56, -r * 0.95, r * 1.02, r * 1.9, r * 0.42);
-      ctx.fill();
-      ctx.stroke();
-
-      // Torn vest / crimson raid war-marks
-      ctx.fillStyle = isHit ? '#ffe4e6' : isRaid ? '#7f1d1d' : '#365314';
-      this.roundedRectPath(ctx, -r * 0.36, -r * 0.62, r * 0.64, r * 1.24, r * 0.25);
-      ctx.fill();
-
-      // Reaching left claw arm
-      ctx.fillStyle = isHit ? '#ffffff' : '#65a30d';
-      ctx.strokeStyle = '#090d16';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.ellipse(r * 0.52, -r * 0.68, 4.4, 2.5, 0.25, 0, TWO_PI);
-      ctx.fill();
-      ctx.stroke();
-
-      // Right weapon arm + Wooden Club / Nailed Bat / Iron-Banded War Plank
-      const weaponSwingAng = isWindup
-        ? -0.95 - windupP * 0.72
-        : isStrike
-          ? 1.15
-          : z.atkPhase === 'recover'
-            ? 0.55
-            : -0.25 + stride * 0.14;
-
-      ctx.save();
-      ctx.translate(r * 0.22, r * 0.68);
-      ctx.rotate(weaponSwingAng);
-
-      // Gripping undead hand
-      ctx.fillStyle = isHit ? '#ffffff' : '#84cc16';
-      ctx.beginPath();
-      ctx.arc(3, 0, 3.0, 0, TWO_PI);
-      ctx.fill();
-      ctx.stroke();
-
-      if (variant === 2) {
-        // Iron-Banded Splintered War Plank (heavy Raid / brute weapon)
-        ctx.fillStyle = isHit ? '#ffffff' : '#92400e';
-        ctx.strokeStyle = '#090d16';
-        ctx.lineWidth = 1.1;
+      if (isBrute) {
+        // === ARCHETYPE 2: BRUTE (Heavy Armored Door-Breacher) ===
+        // Heavy wide ground shadow
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.58)';
         ctx.beginPath();
-        ctx.moveTo(1, -2.4);
-        ctx.lineTo(22, -3.8);
-        ctx.lineTo(26, -1.2);
-        ctx.lineTo(23.5, 1.2);
-        ctx.lineTo(25.5, 3.6);
-        ctx.lineTo(1, 2.4);
-        ctx.closePath();
+        ctx.ellipse(-1.5, 2, r * 1.05, r * 1.15, 0, 0, TWO_PI);
+        ctx.fill();
+
+        // Heavy steel-shod boots
+        const footOff = stride * 3.2;
+        ctx.fillStyle = isHit ? '#ffffff' : '#1e293b';
+        ctx.beginPath();
+        ctx.ellipse(footOff, -r * 0.46, 4.4, 2.8, 0, 0, TWO_PI);
+        ctx.ellipse(-footOff, r * 0.46, 4.4, 2.8, 0, 0, TWO_PI);
+        ctx.fill();
+
+        // Broad hulking torso base
+        ctx.fillStyle = isHit ? '#ffffff' : '#365314';
+        ctx.strokeStyle = '#090d16';
+        ctx.lineWidth = 1.6;
+        this.roundedRectPath(ctx, -r * 0.68, -r * 1.04, r * 1.24, r * 2.08, r * 0.42);
         ctx.fill();
         ctx.stroke();
-        // Steel binding bands & protruding nails
-        ctx.fillStyle = '#94a3b8';
-        ctx.fillRect(10, -3.2, 2.8, 6.4);
-        ctx.fillRect(17, -3.7, 2.8, 7.4);
-        ctx.strokeStyle = '#e2e8f0';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(19, -3.8);
-        ctx.lineTo(21, -7.2);
-        ctx.moveTo(14, 3.4);
-        ctx.lineTo(15.5, 6.5);
+
+        // Riveted iron chestplate & crimson siege straps
+        ctx.fillStyle = isHit ? '#e2e8f0' : '#334155';
+        this.roundedRectPath(ctx, -r * 0.44, -r * 0.74, r * 0.88, r * 1.48, r * 0.24);
+        ctx.fill();
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = 1.0;
         ctx.stroke();
-      } else if (variant === 1) {
-        // Nailed Wooden Baseball Bat
-        ctx.fillStyle = isHit ? '#ffffff' : '#b45309';
+
+        ctx.fillStyle = isHit ? '#ffe4e6' : '#7f1d1d';
+        ctx.fillRect(-r * 0.32, -r * 0.16, r * 0.68, r * 0.32);
+
+        // Twin heavy iron shoulder pauldrons with spikes
+        ctx.fillStyle = isHit ? '#ffffff' : '#475569';
         ctx.strokeStyle = '#090d16';
-        ctx.lineWidth = 1.1;
-        ctx.beginPath();
-        ctx.moveTo(0, -1.5);
-        ctx.lineTo(19, -3.4);
-        ctx.arc(20.5, 0, 3.4, -1.57, 1.57);
-        ctx.lineTo(0, 1.5);
-        ctx.closePath();
+        ctx.lineWidth = 1.3;
+        this.roundedRectPath(ctx, -r * 0.42, -r * 1.1, r * 0.82, r * 0.62, r * 0.25);
         ctx.fill();
         ctx.stroke();
-        // Glinting spikes near bat head
-        ctx.strokeStyle = '#e2e8f0';
+        this.roundedRectPath(ctx, -r * 0.42, r * 0.48, r * 0.82, r * 0.62, r * 0.25);
+        ctx.fill();
+        ctx.stroke();
+
+        // Shoulder armor bolts
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillRect(-2, -r * 0.86, 2.2, 2.2);
+        ctx.fillRect(-2, r * 0.72, 2.2, 2.2);
+
+        // Heavy armored bracing left gauntlet
+        ctx.fillStyle = isHit ? '#ffffff' : '#64748b';
+        ctx.strokeStyle = '#090d16';
         ctx.lineWidth = 1.2;
         ctx.beginPath();
-        ctx.moveTo(16, -3.0);
-        ctx.lineTo(18, -6.4);
-        ctx.moveTo(19.5, 3.2);
-        ctx.lineTo(21.5, 6.4);
+        ctx.ellipse(r * 0.58, -r * 0.66, 5.4, 3.2, 0.22, 0, TWO_PI);
+        ctx.fill();
         ctx.stroke();
-      } else {
-        // Heavy Gnarled Wooden Club
+
+        // Right siege arm + Massive Iron-Banded War Hammer / Door-Breaker Beam
+        const slamAng = isWindup
+          ? -1.1 - windupP * 0.78
+          : isStrike
+            ? 1.25
+            : z.atkPhase === 'recover'
+              ? 0.62
+              : -0.22 + stride * 0.1;
+
+        ctx.save();
+        ctx.translate(r * 0.26, r * 0.74);
+        ctx.rotate(slamAng);
+
+        ctx.fillStyle = isHit ? '#ffffff' : '#64748b';
+        ctx.strokeStyle = '#090d16';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(3.5, 0, 3.8, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
+
+        // Thick reinforced shaft
         ctx.fillStyle = isHit ? '#ffffff' : '#78350f';
+        ctx.fillRect(2, -2.4, 24, 4.8);
+        ctx.strokeRect(2, -2.4, 24, 4.8);
+
+        // Heavy riveted iron hammerhead block + steel spikes
+        ctx.fillStyle = isHit ? '#ffffff' : '#475569';
+        this.roundedRectPath(ctx, 18, -7.2, 9.5, 14.4, 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillRect(25.5, -5.8, 2.2, 11.6);
+        ctx.fillStyle = '#f97316';
+        ctx.fillRect(20, -2.2, 3.6, 4.4);
+
+        if (isWindup && windupP > 0.5) {
+          ctx.fillStyle = '#fb923c';
+          ctx.beginPath();
+          ctx.arc(24, 0, 3.5 + (windupP - 0.5) * 6.0, 0, TWO_PI);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Armored Brute Helmet / Heavy Skull + Molten Eyes
+        ctx.fillStyle = isHit ? '#ffffff' : '#4d7c0f';
         ctx.strokeStyle = '#090d16';
-        ctx.lineWidth = 1.1;
+        ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.moveTo(0, -1.8);
-        ctx.lineTo(15, -3.8);
-        ctx.lineTo(22, -2.5);
-        ctx.lineTo(21, 2.8);
-        ctx.lineTo(14, 3.8);
-        ctx.lineTo(0, 1.8);
+        ctx.arc(r * 0.16, 0, r * 0.5, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
+
+        // Iron siege faceplate / horned crown
+        ctx.fillStyle = isHit ? '#e2e8f0' : '#334155';
+        ctx.beginPath();
+        ctx.arc(r * 0.14, 0, r * 0.48, 1.15, 5.13);
+        ctx.fill();
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(r * 0.25, -r * 0.46);
+        ctx.lineTo(r * 0.56, -r * 0.22);
+        ctx.lineTo(r * 0.56, r * 0.22);
+        ctx.lineTo(r * 0.25, r * 0.46);
+        ctx.stroke();
+
+        // Brute eyes (molten amber -> crimson flare on slam windup)
+        ctx.fillStyle = isWindup ? '#ff1744' : '#fb923c';
+        ctx.beginPath();
+        ctx.arc(r * 0.44, -r * 0.22, isWindup ? 2.1 : 1.65, 0, TWO_PI);
+        ctx.arc(r * 0.44, r * 0.22, isWindup ? 2.1 : 1.65, 0, TWO_PI);
+        ctx.fill();
+      } else {
+        // === ARCHETYPE 1: STALKER (Fast Woodland Ambusher) ===
+        // Sleek ambush sprint blur line when rushing a survivor or sound ripple
+        if (z.ambushActive && !isHit) {
+          ctx.strokeStyle = 'rgba(190, 242, 100, 0.28)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(-r * 1.45, -r * 0.35);
+          ctx.lineTo(-r * 0.65, -r * 0.35);
+          ctx.moveTo(-r * 1.65, r * 0.35);
+          ctx.lineTo(-r * 0.75, r * 0.35);
+          ctx.stroke();
+        }
+
+        // Lean shadow
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.46)';
+        ctx.beginPath();
+        ctx.ellipse(-1, 1.5, r * 0.88, r * 0.96, 0, 0, TWO_PI);
+        ctx.fill();
+
+        // Quick striding feet
+        const footOff = stride * (z.ambushActive ? 4.8 : 3.6);
+        ctx.fillStyle = isHit ? '#ffffff' : '#0f172a';
+        ctx.beginPath();
+        ctx.ellipse(footOff, -r * 0.42, 3.1, 1.9, 0, 0, TWO_PI);
+        ctx.ellipse(-footOff, r * 0.42, 3.1, 1.9, 0, 0, TWO_PI);
+        ctx.fill();
+
+        // Lean tapered predator torso (dark woodland moss-slate)
+        ctx.fillStyle = isHit ? '#ffffff' : isRaid ? '#3f6212' : '#1e293b';
+        ctx.strokeStyle = isRaid ? '#fb7185' : '#090d16';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(-r * 0.72, -r * 0.62);
+        ctx.quadraticCurveTo(r * 0.1, -r * 0.98, r * 0.56, -r * 0.58);
+        ctx.lineTo(r * 0.56, r * 0.58);
+        ctx.quadraticCurveTo(r * 0.1, r * 0.98, -r * 0.72, r * 0.62);
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = '#d97706';
-        ctx.fillRect(11, -2.0, 7, 1.4);
-      }
 
-      // Windup glint spark on weapon tip right before strike
-      if (isWindup && windupP > 0.55) {
-        ctx.fillStyle = '#fef08a';
+        // Pale gaunt spine ridge
+        ctx.fillStyle = isHit ? '#e2e8f0' : '#4d7c0f';
+        ctx.fillRect(-r * 0.48, -1.6, r * 0.68, 3.2);
+
+        // Swept left bone-claw
+        ctx.fillStyle = isHit ? '#ffffff' : '#84cc16';
+        ctx.strokeStyle = '#090d16';
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.arc(21, 0, 2.6 + (windupP - 0.55) * 4.5, 0, TWO_PI);
+        ctx.moveTo(r * 0.25, -r * 0.78);
+        ctx.lineTo(r * 1.15, -r * 0.54);
+        ctx.lineTo(r * 0.68, -r * 0.34);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Fast slashing right talon/shiv arm
+        const slashAng = isWindup
+          ? -0.85 - windupP * 0.65
+          : isStrike
+            ? 1.12
+            : z.atkPhase === 'recover'
+              ? 0.45
+              : -0.18 + stride * 0.16;
+
+        ctx.save();
+        ctx.translate(r * 0.24, r * 0.66);
+        ctx.rotate(slashAng);
+
+        ctx.fillStyle = isHit ? '#ffffff' : '#a3e635';
+        ctx.beginPath();
+        ctx.arc(2.5, 0, 2.5, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
+
+        // Jagged rusted shiv / bone talon
+        ctx.fillStyle = isHit ? '#ffffff' : '#cbd5e1';
+        ctx.strokeStyle = '#090d16';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(2, -1.8);
+        ctx.lineTo(15.5, -0.6);
+        ctx.lineTo(17.5, 0.8);
+        ctx.lineTo(2, 1.8);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        if (isWindup && windupP > 0.55) {
+          ctx.fillStyle = '#fef08a';
+          ctx.beginPath();
+          ctx.arc(15, 0, 2.2 + (windupP - 0.55) * 3.5, 0, TWO_PI);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Forward-jutting sleek skull + glowing yellow predator eyes
+        ctx.fillStyle = isHit ? '#ffffff' : '#84cc16';
+        ctx.strokeStyle = '#090d16';
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.ellipse(r * 0.24, 0, r * 0.56, r * 0.46, 0, 0, TWO_PI);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = isHit ? '#e2e8f0' : '#0f172a';
+        ctx.beginPath();
+        ctx.arc(r * 0.02, 0, r * 0.4, 1.45, 4.83);
+        ctx.fill();
+
+        ctx.fillStyle = isWindup ? '#ff1744' : '#fef08a';
+        ctx.beginPath();
+        ctx.arc(r * 0.54, -r * 0.19, isWindup ? 1.75 : 1.4, 0, TWO_PI);
+        ctx.arc(r * 0.54, r * 0.19, isWindup ? 1.75 : 1.4, 0, TWO_PI);
         ctx.fill();
       }
-      ctx.restore();
-
-      // Zombie head + glowing sickly-yellow eyes
-      ctx.fillStyle = isHit ? '#ffffff' : isRaid ? '#84cc16' : '#a3e635';
-      ctx.strokeStyle = '#090d16';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.arc(r * 0.14, 0, r * 0.56, 0, TWO_PI);
-      ctx.fill();
-      ctx.stroke();
-
-      // Dark unkempt hair / skull ridge
-      ctx.fillStyle = isHit ? '#e2e8f0' : '#1a2e05';
-      ctx.beginPath();
-      ctx.arc(-r * 0.04, 0, r * 0.44, 1.4, 4.88);
-      ctx.fill();
-
-      // Glowing eyes (burn bright red-orange during windup!)
-      ctx.fillStyle = isWindup ? '#ff1744' : isRaid ? '#fb7185' : '#fef08a';
-      ctx.beginPath();
-      ctx.arc(r * 0.46, -r * 0.2, isWindup ? 1.8 : 1.4, 0, TWO_PI);
-      ctx.arc(r * 0.46, r * 0.2, isWindup ? 1.8 : 1.4, 0, TWO_PI);
-      ctx.fill();
 
       ctx.restore();
+
+      // Perfect Brace stun ring around Brute head
+      if (isStunned) {
+        const sAng = t * 8;
+        ctx.save();
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(zx, zy - r - 3, 12, 4.5, 0, 0, TWO_PI);
+        ctx.stroke();
+        ctx.fillStyle = '#fde047';
+        for (let k = 0; k < 2; k++) {
+          const a = sAng + k * Math.PI;
+          ctx.beginPath();
+          ctx.arc(zx + Math.cos(a) * 11, zy - r - 3 + Math.sin(a) * 4, 1.9, 0, TWO_PI);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
       ctx.lineWidth = 1;
-      this.drawHpBar(ctx, zx, zy - r - 8, isRaid ? 25 : 22, z.hp / Math.max(1, z.maxHp), isRaid ? '#f97316' : '#84cc16');
+      this.drawHpBar(
+        ctx,
+        zx,
+        zy - r - 8,
+        isBrute ? 30 : 20,
+        z.hp / Math.max(1, z.maxHp),
+        isBrute ? '#f97316' : isRaid ? '#fb923c' : '#84cc16',
+      );
+      if (isBrute) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.strokeStyle = '#090d16';
+        ctx.lineWidth = 0.8;
+        ctx.fillRect(zx - 19, zy - r - 9, 4, 5);
+        ctx.strokeRect(zx - 19, zy - r - 9, 4, 5);
+      }
     }
   }
 
@@ -1455,32 +1684,73 @@ export class Renderer25D {
       Math.hypot(Math.max(px, Config.VIEW_W - px), Math.max(py, Config.VIEW_H - py)),
     );
     const innerStop = Math.max(0.02, Math.min(0.45, vis.innerRadius / maxEdgeDist));
-    const outerStop = Math.max(innerStop + 0.06, Math.min(0.88, vis.outerRadius / maxEdgeDist));
-    const midStop = innerStop + (outerStop - innerStop) * 0.55;
+    const outerStop = Math.max(innerStop + 0.06, Math.min(0.84, vis.outerRadius / maxEdgeDist));
+    const midStop = innerStop + (outerStop - innerStop) * 0.48;
+    const farStop = Math.min(0.96, outerStop + (1 - outerStop) * 0.28);
     const maxA = Math.min(MAX_SHADOW_OVERLAY_ALPHA, vis.maxAlpha);
 
     ctx.save();
-    // Subtle personal vision illumination around the survivor so surrounding tiles/doors stay readable
+    // Soft radial personal vision halo illumination around the survivor
     if (pSurv && pSurv.alive) {
-      const glow = ctx.createRadialGradient(px, py, 0, px, py, vis.outerRadius);
-      glow.addColorStop(0, vis.isBlackout ? 'rgba(226,232,240,0.11)' : 'rgba(226,232,240,0.06)');
-      glow.addColorStop(0.65, vis.isBlackout ? 'rgba(148,163,184,0.04)' : 'rgba(148,163,184,0.02)');
+      const glow = ctx.createRadialGradient(px, py, 0, px, py, vis.outerRadius * 1.15);
+      glow.addColorStop(0, vis.isBlackout ? 'rgba(226,232,240,0.12)' : 'rgba(226,232,240,0.08)');
+      glow.addColorStop(0.62, vis.isBlackout ? 'rgba(148,163,184,0.04)' : 'rgba(148,163,184,0.025)');
       glow.addColorStop(1, 'rgba(148,163,184,0)');
       ctx.fillStyle = glow;
       ctx.beginPath();
-      ctx.arc(px, py, vis.outerRadius, 0, TWO_PI);
+      ctx.arc(px, py, vis.outerRadius * 1.15, 0, TWO_PI);
       ctx.fill();
     }
 
-    // Soft radial shadow overlay: 100% clear at player core, max 88% alpha in furthest shadows
+    // Deepened horror darkness overlay: clear core halo -> murky medium-far corridors & woods (max 88% alpha)
     const grad = ctx.createRadialGradient(px, py, 0, px, py, maxEdgeDist);
-    grad.addColorStop(0, 'rgba(3,5,10,0)');
-    grad.addColorStop(innerStop, 'rgba(3,5,10,0)');
-    grad.addColorStop(midStop, `rgba(3,5,10,${(maxA * 0.45).toFixed(3)})`);
-    grad.addColorStop(outerStop, `rgba(3,5,10,${(maxA * 0.85).toFixed(3)})`);
-    grad.addColorStop(1, `rgba(3,5,10,${maxA.toFixed(3)})`);
+    grad.addColorStop(0, 'rgba(2,4,9,0)');
+    grad.addColorStop(innerStop, 'rgba(2,4,9,0)');
+    grad.addColorStop(midStop, `rgba(2,4,9,${(maxA * 0.42).toFixed(3)})`);
+    grad.addColorStop(outerStop, `rgba(2,4,9,${(maxA * 0.86).toFixed(3)})`);
+    grad.addColorStop(farStop, `rgba(2,4,9,${maxA.toFixed(3)})`);
+    grad.addColorStop(1, `rgba(2,4,9,${maxA.toFixed(3)})`);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, Config.VIEW_W, Config.VIEW_H);
+
+    // Subtle interior room lighting & brief electrical flicker when Monster approaches the door
+    if (pSurv && pSurv.alive && pSurv.roomId !== null && this.engine.inOwnRoom(pSurv)) {
+      const rm = this.engine.rooms[pSurv.roomId];
+      if (rm && rm.powerCutT <= 0) {
+        const rx = (rm.x + 6 - this.cam.x + shkX) * this.cam.zoom + Config.VIEW_W / 2;
+        const ry = (rm.y + 6 - this.cam.y + shkY) * this.cam.zoom + Config.VIEW_H / 2;
+        const rw = (rm.w - 12) * this.cam.zoom;
+        const rh = (rm.h - 12) * this.cam.zoom;
+        const flickerDim = computeRoomFlickerDimFactor(this.roomFlickerT);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(rx, ry, rw, rh);
+        ctx.clip();
+
+        if (flickerDim < 0.85) {
+          const bulbGain = 1 - flickerDim;
+          const rcx = (rm.x + rm.w * 0.5 - this.cam.x + shkX) * this.cam.zoom + Config.VIEW_W / 2;
+          const rcy = (rm.y + rm.h * 0.5 - this.cam.y + shkY) * this.cam.zoom + Config.VIEW_H / 2;
+          const bulbR = Math.max(rw, rh) * 0.72;
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const rGrad = ctx.createRadialGradient(rcx, rcy, 0, rcx, rcy, bulbR);
+          rGrad.addColorStop(0, `rgba(253, 224, 138, ${(0.15 * bulbGain).toFixed(3)})`);
+          rGrad.addColorStop(0.65, `rgba(245, 158, 11, ${(0.07 * bulbGain).toFixed(3)})`);
+          rGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+          ctx.fillStyle = rGrad;
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.restore();
+        }
+
+        if (flickerDim > 0.04) {
+          ctx.fillStyle = `rgba(2, 4, 9, ${(0.62 * flickerDim).toFixed(3)})`;
+          ctx.fillRect(rx, ry, rw, rh);
+        }
+        ctx.restore();
+      }
+    }
 
     // Warm sanctuary illumination pools around lit Forest Warding Shrines cutting softly through night shadows
     for (let i = 0; i < this.engine.forestShrines.length; i++) {
@@ -1510,6 +1780,132 @@ export class Renderer25D {
       ctx.arc(px, py, vis.outerRadius, 0, TWO_PI);
       ctx.stroke();
     }
+    ctx.restore();
+  }
+
+  /**
+   * Renders ONLY two glowing crimson eyes (Monster) or two dim yellow eyes (Zombies)
+   * when enemies lurk outside the player's clear vision halo in the dark.
+   */
+  private drawDarknessGlowingEyes(
+    ctx: CanvasRenderingContext2D,
+    f: CameraFrustum,
+    pSurv: Survivor | null,
+    shkX: number,
+    shkY: number,
+  ): void {
+    if (!this.isDarknessActive() || !pSurv || !pSurv.alive) return;
+    const t = this.engine.time;
+    const pulse = 0.5 + 0.5 * Math.sin(t * 6.4);
+
+    ctx.save();
+    ctx.translate(Config.VIEW_W / 2, Config.VIEW_H / 2);
+    ctx.scale(this.cam.zoom, this.cam.zoom);
+    ctx.translate(-this.cam.x + shkX, -this.cam.y + shkY);
+
+    // 1. Zombies outside clear vision -> two dim glowing yellow eyes
+    const zombies = this.engine.zombies;
+    for (let i = 0; i < zombies.length; i++) {
+      const z = zombies[i];
+      if (!z.alive || !isCircleInFrustum(z.x, z.y, z.radius + 20, f)) continue;
+      if (this.isEntityInClearVision(z.x, z.y, pSurv)) continue;
+
+      const zx = z.x + (z.lungeX ?? 0) * 0.45;
+      const zy = z.y + (z.lungeY ?? 0) * 0.45;
+      const stride = Math.sin(z.walkPhase);
+      const isWindup = z.atkPhase === 'windup';
+      const isStrike = z.atkPhase === 'strike';
+      const baseH =
+        isWindup || isStrike
+          ? (z.atkHeading ?? z.aimAngle ?? (z.facing >= 0 ? 0 : Math.PI))
+          : (z.aimAngle ?? (z.facing >= 0 ? 0 : Math.PI));
+      const heading = baseH + stride * 0.08;
+      const isBrute = z.archetype === 'brute';
+      const r = z.radius;
+      const lx = isBrute ? r * 0.44 : r * 0.54;
+      const ly = isBrute ? r * 0.22 : r * 0.19;
+      const cos = Math.cos(heading);
+      const sin = Math.sin(heading);
+
+      const e1x = zx + lx * cos + ly * sin;
+      const e1y = zy + lx * sin - ly * cos;
+      const e2x = zx + lx * cos - ly * sin;
+      const e2y = zy + lx * sin + ly * cos;
+
+      ctx.fillStyle = 'rgba(234, 179, 8, 0.22)';
+      ctx.beginPath();
+      ctx.arc(e1x, e1y, 3.3, 0, TWO_PI);
+      ctx.arc(e2x, e2y, 3.3, 0, TWO_PI);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.8)';
+      ctx.beginPath();
+      ctx.arc(e1x, e1y, 1.45, 0, TWO_PI);
+      ctx.arc(e2x, e2y, 1.45, 0, TWO_PI);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(254, 249, 195, 0.72)';
+      ctx.beginPath();
+      ctx.arc(e1x + cos * 0.25, e1y + sin * 0.25, 0.65, 0, TWO_PI);
+      ctx.arc(e2x + cos * 0.25, e2y + sin * 0.25, 0.65, 0, TWO_PI);
+      ctx.fill();
+    }
+
+    // 2. Main Monster outside clear vision -> two glowing crimson-red eyes
+    const m = this.engine.monster;
+    if (m && m.hp > 0) {
+      const evo = Math.max(0, m.evolutionStage || 0);
+      const evoScale = 1 + evo * 0.08;
+      if (isCircleInFrustum(m.x, m.y, m.radius * evoScale + 48, f) && !this.isEntityInClearVision(m.x, m.y, pSurv)) {
+        const heading = this.resolveMonsterAngle(m);
+        const r = m.radius * 1.22 * evoScale;
+        const isWindup = m.atkPhase === 'windup';
+        const windupDur = Math.max(0.05, m.atkWindupDur ?? 0.14);
+        const windupP = isWindup ? 1 - Math.max(0, Math.min(1, (m.atkPhaseT ?? 0) / windupDur)) : 0;
+        const coilBack = isWindup ? -6.2 * windupP : 0;
+        const isWoundedLimp = Boolean(m.woundedEscapeActive);
+        const limpBobY = isWoundedLimp ? Math.sin(m.walkPhase * 1.4) * 2.6 : 0;
+        const limpTilt = isWoundedLimp ? (0.14 + Math.sin(m.walkPhase * 1.4) * 0.08) * m.facing : 0;
+
+        const mx = m.x + m.lungeX * 0.45 + Math.cos(heading) * coilBack;
+        const my = m.y + m.lungeY * 0.45 + Math.sin(heading) * coilBack + limpBobY;
+        const totalAng = heading + limpTilt;
+        const cos = Math.cos(totalAng);
+        const sin = Math.sin(totalAng);
+
+        const headX = r * 0.34;
+        const headR = r * 0.54;
+        const eyeX = headX + headR * 0.46;
+        const eyeY = headR * 0.36;
+
+        const e1x = mx + eyeX * cos + eyeY * sin;
+        const e1y = my + eyeX * sin - eyeY * cos;
+        const e2x = mx + eyeX * cos - eyeY * sin;
+        const e2y = my + eyeX * sin + eyeY * cos;
+
+        if (m.phantomStepT > 0) ctx.globalAlpha = 0.65;
+
+        const glowR = 6.0 + pulse * 1.5;
+        ctx.fillStyle = 'rgba(225, 29, 72, 0.42)';
+        ctx.beginPath();
+        ctx.arc(e1x, e1y, glowR, 0, TWO_PI);
+        ctx.arc(e2x, e2y, glowR, 0, TWO_PI);
+        ctx.fill();
+
+        ctx.fillStyle = '#ff1744';
+        ctx.beginPath();
+        ctx.arc(e1x, e1y, 2.5, 0, TWO_PI);
+        ctx.arc(e2x, e2y, 2.5, 0, TWO_PI);
+        ctx.fill();
+
+        ctx.fillStyle = '#ffe4e6';
+        ctx.beginPath();
+        ctx.arc(e1x + cos * 0.45, e1y + sin * 0.45, 0.95, 0, TWO_PI);
+        ctx.arc(e2x + cos * 0.45, e2y + sin * 0.45, 0.95, 0, TWO_PI);
+        ctx.fill();
+      }
+    }
+
     ctx.restore();
   }
 
@@ -1913,7 +2309,9 @@ export class Renderer25D {
     const m = this.engine.monster;
     const evo = m ? Math.max(0, m.evolutionStage || 0) : 0;
     const evoScale = 1 + evo * 0.08;
+    const pSurv = this.engine.getPlayerSurvivor();
     if (!m || m.hp <= 0 || !isCircleInFrustum(m.x, m.y, m.radius * evoScale + 48, f)) return;
+    if (!this.isEntityInClearVision(m.x, m.y, pSurv)) return;
 
     const heading = this.resolveMonsterAngle(m);
     drawMonsterAfterimages(ctx, m.afterimages);
@@ -2038,6 +2436,7 @@ export class Renderer25D {
     if (!m || m.hp <= 0 || this.engine.phase !== 'NIGHT') return;
     const range = m.visionRange ?? 230;
     if (!isCircleInFrustum(m.x, m.y, range + 20, f)) return;
+    if (!this.isEntityInClearVision(m.x, m.y, this.engine.getPlayerSurvivor())) return;
 
     const halfAng = m.visionHalfAngle ?? 0.58;
     const baseAng = m.visionAngle ?? this.resolveMonsterAngle(m);
@@ -3252,9 +3651,10 @@ export class Renderer25D {
     for (let i = 0; i < miniZombies.length; i++) {
       const z = miniZombies[i];
       if (!z.alive) continue;
+      const isBrute = (z.archetype ?? miniRaid.get(z.id)?.archetype) === 'brute';
       const isRaid = miniRaid.has(z.id);
-      mCtx.fillStyle = isRaid ? '#f97316' : '#84cc16';
-      const sz = isRaid ? 2.5 : 2;
+      mCtx.fillStyle = isBrute ? '#f97316' : isRaid ? '#fde047' : '#84cc16';
+      const sz = isBrute ? 3.4 : isRaid ? 2.4 : 2;
       mCtx.fillRect(mx(z.x) - sz * 0.5, my(z.y) - sz * 0.5, sz, sz);
     }
     const pRoomId = this.engine.getPlayerSurvivor()?.roomId ?? null;
@@ -3311,7 +3711,7 @@ export class Renderer25D {
     }
     const mn = this.engine.monster;
     if (mn && mn.hp > 0) this.drawCircle(mCtx, mx(mn.x), my(mn.y), 3, mn.phantomStepT > 0 ? '#22d3ee' : '#ef4444');
-    mCtx.strokeStyle = this.cam.scoutMode ? '#facc15' : 'rgba(255,255,255,0.65)';
+    mCtx.strokeStyle = 'rgba(255,255,255,0.65)';
     mCtx.strokeRect(mx(this.cam.x - Config.VIEW_W / 2 / this.cam.zoom), my(this.cam.y - Config.VIEW_H / 2 / this.cam.zoom), (Config.VIEW_W / this.cam.zoom) * sx, (Config.VIEW_H / this.cam.zoom) * sy);
   }
 }
