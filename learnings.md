@@ -1,0 +1,7 @@
+# learnings.md — Confirmed Root-Cause Lessons
+
+- **Hell Zone Retreat Loop:** Never allow the AI bot non-lethal damage floor to sit below the Monster's Hell Zone retreat threshold, because bot chip damage will force endless retreat loops. Never let Hell Demons aggro or counter-hit a retreating AI Monster, or its out-of-combat timer resets continuously and traps it in combat lock.
+- **Headless Sim Illusion:** Never use asymmetric proximity thresholds for the Human Player vs. AI Bots in `aiDirector.ts` or `balanceSim.test.ts` (such as counting corridor drive-bys as Player engagements). Always measure real door-siege and active chase time alongside realistic human reaction lag.
+- **Roar Spam & Runaway Boss HP:** Keep Monster `roar` cooldown long with a siege-duration gate and Perfect Brace stun immunity so fortified doors have real counterplay. Cap passive Night XP and per-kill HP scaling so Lv.1 bosses remain killable instead of ballooning to 3500+ HP.
+- **Indoor Zombie Blindness & Door Alignment:** Raid and corridor zombies must actively aggro exposed hallway players using asymmetric senses (Stalker directional sight vs. Brute sound ripples) instead of blind door tunnel-vision. Door attackers must align strictly in front of `(rm.door.outX, rm.door.outY)` on the exterior corridor side before winding up swings.
+- **Monolith Safety:** Never bundle large `engine.ts` rewrites with multi-file feature or balance changes. Extract cohesive modules with zero behavior changes and verify headless tests and `tsc --noEmit` after every pass.
