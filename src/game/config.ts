@@ -47,7 +47,9 @@ export const Config = {
 
   // 3-Sided Cursed Forest gameplay tuning
   WOODS_SPEED_MULT: 1.12,
-  WOODS_MAX_ZOMBIES: 12,
+  WOODS_MAX_ZOMBIES: 9,
+  WOODS_MAX_SIMULTANEOUS_AGGRO: 2,
+  WOODS_AGGRO_CAP_RADIUS: 420,
   WOODS_ZOMBIE_HP: 105,
   WOODS_ZOMBIE_SPD: 54,
   WOODS_ZOMBIE_DMG: 14,
@@ -56,24 +58,28 @@ export const Config = {
   ZOMBIE_ARCHETYPES: {
     stalker: {
       baseHp: 105,
-      patrolSpd: 66,
-      sprintSpd: 118,
+      patrolSpd: 64,
+      sprintSpd: 116,
       dmg: 14,
       atkCd: 1.05,
       windupDur: 0.30,
       radius: 11,
-      aggroRange: 285,
+      aggroRange: 195,
+      sightRange: 195,
+      visionHalfAngle: 0.66,
+      bodyBumpRange: 34,
       armorDr: 0,
     },
     brute: {
       baseHp: 260,
-      spd: 64,
-      maxSpd: 84,
+      spd: 58,
+      maxSpd: 78,
       dmg: 28,
       doorDmg: 34,
       atkCd: 1.42,
       windupDur: 0.64,
       radius: 16.5,
+      hearRange: 345,
       armorDr: 0.45,
       playerGunBonusMult: 1.3,
     },
@@ -174,9 +180,15 @@ export const Config = {
   MONSTER_DOOR_XP: 13, // Rewarding XP per door hit
   MONSTER_NIGHT_PASSIVE_XP_PER_SEC: 4.5, // Steady NIGHT Threat XP -> LV.2 late N1/early N2, LV.3 N2/N3, LV.4 late game
   MONSTER_KILL_XP: 45,
+  MONSTER_BOT_KILL_XP: 155, // Major XP surge when Monster eliminates a Survivor bot
+  MONSTER_BOT_KILL_DMG_BONUS_PCT: 0.14, // +14% permanent attack growth per Survivor kill
+  MONSTER_BOT_KILL_HP_BONUS_PCT: 0.10, // +10% permanent max HP growth per Survivor kill
+  MONSTER_BOT_KILL_HEAL_PCT: 0.12, // Modest +12% bloodlust heal on kill (never full heal)
+  BOT_MONSTER_DMG_MULT: 0.30, // Strong bot-vs-boss damage mitigation so bot turrets repel, never melt Monster off-screen
+  BOT_MONSTER_NONLETHAL_FLOOR_PCT: 0.36, // Bot damage can NEVER drop AI Monster below 36% HP (Human Player is always decisive killer)
   MONSTER_EVOLVE_HEAL_PCT: 0.18, // +18% max HP flat bonus on level-up (never full-heal)
   MONSTER_HUNTER_SPEED_MULT: 1.26, // +26% chase speed when actively chasing a spotted survivor in vision cone
-  MONSTER_RETREAT_HP_PCT: 0.30, // Drop below ~30% HP triggers Wounded Escape toward bottom Hell Zone
+  MONSTER_RETREAT_HP_PCT: 0.26, // Drop below ~26% HP triggers Wounded Escape toward bottom Hell Zone (unreachable via bot damage alone)
   MONSTER_RETARGET_DMG_PCT: 0.24, // Losing >24% max HP at one door triggers break-off & Player-Target Cooldown
   DRAWER_INPUT_GUARD_MS: 280, // Mobile ghost-click guard after opening room build/action drawer
   EMERGENCY_REPAIR_CD: 10,

@@ -136,7 +136,7 @@ export const HELL_ZONE_MONSTER_REGEN_PCT = 0.028; // Visibly gradual 2.8% max HP
 export const HELL_ZONE_OUT_OF_COMBAT_SEC = 3.0;
 export const HELL_ZONE_MAX_HEAL_PER_VISIT_PCT = 0.26; // Brief, capped 26% max HP recovery per Hell Zone retreat
 export const HELL_ZONE_MAX_VISIT_STAY_SEC = 9.5; // Hard stay-time cap per heal visit so Monster cannot stall the match
-export const HELL_ZONE_HEAL_COOLDOWN_SEC = 38.0; // Mandatory cooldown before Monster can dip back to heal again
+export const HELL_ZONE_HEAL_COOLDOWN_SEC = 48.0; // Mandatory cooldown before Monster can dip back to heal again
 
 export const HELL_DEMON_COUNT = 4; // 3-4 active demons
 export const HELL_DEMON_RESPAWN_SEC = 30.0; // Respawn every 30s
@@ -388,6 +388,14 @@ export class HellZoneSystem {
     );
   }
 
+  /** Locks the mandatory Hell Zone heal cooldown and resets visit state so Monster cannot yo-yo retreat. */
+  lockMonsterHealCooldown(): void {
+    this.monsterHealCooldownT = HELL_ZONE_HEAL_COOLDOWN_SEC;
+    this.monsterVisitHealedPct = 0;
+    this.monsterVisitStayT = 0;
+    this.isMonsterRegening = false;
+  }
+
   getSurvivorSpeedMultiplier(x: number, y: number): number {
     return this.isInside(x, y) ? HELL_ZONE_SURVIVOR_SPEED_MULT : 1;
   }
@@ -497,7 +505,7 @@ export class HellZoneSystem {
     hasInfernalFeast: boolean,
     callbacks: HellZoneCallbacks,
   ): boolean {
-    if (monster.hp <= 0 || monster.atkCd > 0) return false;
+    if (!monster.isPlayer || monster.hp <= 0 || monster.atkCd > 0) return false;
 
     let bestDemon: HellDemon | null = null;
     let bestDistSq = Infinity;
@@ -741,8 +749,8 @@ export class HellZoneSystem {
               118,
             );
 
-            // Spatial hit check against Monster (rewarding clean dodge or i-frame Perfect Dodge!)
-            if (monster && monsterAlive && monsterInHell) {
+            // Spatial hit check against player-controlled Monster (AI Monster is ignored by Hell Demons)
+            if (monster && monster.isPlayer && monsterAlive && monsterInHell) {
               const inZone = this.isPointInDemonStrikeZone(
                 d,
                 monster.x,
@@ -761,9 +769,16 @@ export class HellZoneSystem {
                     : HELL_DEMON_COUNTER_DMG_PCT * 1.25;
                   const baseDmg = monster.maxHp * pct;
                   const dmgMult = hasInfernalFeast ? INFERNAL_FEAST_DEMON_DMG_MULT : 1;
-                  const counterDmg = Math.max(1, Math.round(baseDmg * dmgMult));
+                  const rawCounterDmg = Math.max(1, Math.round(baseDmg * dmgMult));
+                  let counterDmg = rawCounterDmg;
+                  if (!monster.isPlayer) {
+                    // AI Monster retreating into Hell Zone must NEVER be solo-killed off-screen by Hell Demons
+                    const aiFloor = Math.max(1, Math.ceil(monster.maxHp * 0.22));
+                    const mitigated = Math.max(1, Math.round(rawCounterDmg * 0.35));
+                    counterDmg = Math.max(0, Math.min(mitigated, Math.max(0, monster.hp - aiFloor)));
+                  }
 
-                  monster.hp = Math.max(0, monster.hp - counterDmg);
+                  monster.hp = Math.max(monster.isPlayer ? 0 : 1, monster.hp - counterDmg);
                   monster.hitT = Math.max(monster.hitT, 0.18);
                   this.markMonsterCombat();
                   callbacks.addShake(isThrust ? 6.5 : 5.2);
@@ -814,7 +829,7 @@ export class HellZoneSystem {
         continue;
       }
 
-      if (monster && monsterInHell) {
+      if (monster && monster.isPlayer && monsterInHell) {
         const dx = monster.x - d.x;
         const dy = monster.y - d.y;
         const distSq = dx * dx + dy * dy;
@@ -892,11 +907,13 @@ export class HellZoneSystem {
     }
 
     // Apply visibly gradual Hell Zone recovery with per-visit HP cap, hard stay-time cap, & mandatory cooldown.
-    // Leaving the Hell Zone after healing >= 5% max HP also triggers the cooldown so Monster cannot yo-yo dip!
-    if (this.monsterWasInHell && !monsterInHell && this.monsterVisitHealedPct >= 0.05 && this.monsterHealCooldownT <= 0) {
-      this.monsterHealCooldownT = HELL_ZONE_HEAL_COOLDOWN_SEC;
-      this.monsterVisitHealedPct = 0;
-      this.monsterVisitStayT = 0;
+    // Leaving the Hell Zone after healing >= 1% max HP or staying >= 2.0s always triggers the cooldown so Monster cannot yo-yo dip!
+    if (
+      this.monsterWasInHell &&
+      !monsterInHell &&
+      (this.monsterVisitHealedPct >= 0.01 || this.monsterVisitStayT >= 2.0)
+    ) {
+      this.lockMonsterHealCooldown();
     } else if (!monsterInHell) {
       this.monsterVisitStayT = 0;
     }

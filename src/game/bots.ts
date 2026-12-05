@@ -70,6 +70,7 @@ interface BotExtendedWorldView extends WorldView {
   hellZone?: {
     isInside(x: number, y: number): boolean;
     canMonsterHealInHellZone(): boolean;
+    lockMonsterHealCooldown?(): void;
     readonly monsterHealCooldownT: number;
   };
 }
@@ -263,19 +264,21 @@ export class BotController implements IActorController {
   private getSurvivorMemory(s: Survivor, botIdx = 0): SurvivorBotMemory {
     let mem = this.survivorMem.get(s.id);
     if (!mem) {
-      const personalities: readonly BotPersonality[] = ['CAUTIOUS', 'GREEDY', 'NERVOUS'];
-      const personality = personalities[(botIdx + Math.floor(this.rng() * 3)) % personalities.length];
+      // Deterministic role mix across the 3 AI bots so every match has 1 lagging GREEDY bot,
+      // 1 mid-tier NERVOUS bot, and 1 fortified CAUTIOUS anchor (realistic SOS & Monster growth!)
+      const personalities: readonly BotPersonality[] = ['GREEDY', 'NERVOUS', 'CAUTIOUS'];
+      const personality = personalities[botIdx % personalities.length];
       const econInterval =
         personality === 'GREEDY'
-          ? 0.42 + this.rng() * 0.22
+          ? 1.6 + this.rng() * 0.5
           : personality === 'NERVOUS'
-            ? 0.48 + this.rng() * 0.24
-            : 0.45 + this.rng() * 0.24;
+            ? 1.3 + this.rng() * 0.4
+            : 1.0 + this.rng() * 0.4;
       mem = {
         personality,
         survivalPhase: 'CLAIM_ROOM',
         // Stagger initial decision clock so bots NEVER upgrade or react in synchronized lockstep
-        econThinkT: 0.15 + this.rng() * 0.65 + botIdx * 0.16,
+        econThinkT: 0.2 + this.rng() * 0.7 + botIdx * 0.2,
         econInterval,
         mood: 'CALM',
         moodAlertCdT: 0,
@@ -607,10 +610,21 @@ export class BotController implements IActorController {
   ): number {
     let bestIdx = -1;
     let bestScore = -9999;
+    // Turrets capped at Lv.1 (index 0) for GREEDY and Lv.2 (index 1) for NERVOUS/CAUTIOUS (never Lv.5 Omega Laser)
+    const maxTurretLv = personality === 'GREEDY' ? 0 : 1;
+    const maxSupportLv = personality === 'CAUTIOUS' ? 1 : 0;
 
     for (let i = 0; i < r.slots.length; i++) {
       const sl = r.slots[i];
       if (sl.locked || !sl.building) continue;
+      if (sl.building.kind === 'turret' && sl.building.lv >= maxTurretLv) continue;
+      if (
+        (sl.building.kind === 'drone' || sl.building.kind === 'overclock') &&
+        personality !== 'CAUTIOUS'
+      ) {
+        continue;
+      }
+      if (sl.building.kind !== 'turret' && sl.building.lv >= maxSupportLv) continue;
       const tbl = getBuildingTable(sl.building.kind);
       const nextTier = tbl[sl.building.lv + 1];
       if (!nextTier || cash < nextTier.cost) continue;
@@ -627,7 +641,7 @@ export class BotController implements IActorController {
           kindPriority = 26;
           break;
         case 'drone':
-          kindPriority = personality === 'NERVOUS' ? 36 : 24;
+          kindPriority = 24;
           break;
         case 'overclock':
           kindPriority = 28;
@@ -699,7 +713,12 @@ export class BotController implements IActorController {
     mem.econThinkT -= dt;
     const econTick = mem.econThinkT <= 0;
     if (econTick) {
-      mem.econThinkT = mem.econInterval * (0.85 + this.rng() * 0.3);
+      mem.econThinkT =
+        mem.personality === 'GREEDY'
+          ? 1.6 + this.rng() * 0.5
+          : mem.personality === 'NERVOUS'
+            ? 1.3 + this.rng() * 0.4
+            : 1.0 + this.rng() * 0.4;
     }
 
     const insideOwnRoom = this.isBotInsideRoom(s, r);
@@ -1107,8 +1126,9 @@ export class BotController implements IActorController {
       }
     }
 
-    // Human reaction latency for emergency repair when door takes damage
-    const repairThreshold = mem.personality === 'NERVOUS' ? 0.88 : 0.78;
+    // Human reaction latency for emergency repair when door takes damage (lagging GREEDY bots react late!)
+    const repairThreshold =
+      mem.personality === 'CAUTIOUS' ? 0.58 : mem.personality === 'NERVOUS' ? 0.45 : 0.35;
     const needsEmergencyRepair =
       insideOwnRoom &&
       !r.doorBroken &&
@@ -1118,7 +1138,10 @@ export class BotController implements IActorController {
     if (needsEmergencyRepair) {
       if (!mem.repairPending) {
         mem.repairPending = true;
-        mem.repairReactT = 0.30 + this.rng() * 0.35;
+        mem.repairReactT =
+          mem.personality === 'GREEDY'
+            ? 0.68 + this.rng() * 0.42
+            : 0.34 + this.rng() * 0.36;
       } else if (mem.repairReactT <= 0) {
         mem.repairPending = false;
         dispatch(s.id, { type: 'emergencyRepair' });
@@ -1130,9 +1153,15 @@ export class BotController implements IActorController {
     if (!econTick) return;
 
     // =========================================================================
-    // 5. COMPETENT ROOM DEFENSE & ECONOMY SCALING (6 Base Unlocked Slots ONLY!)
+    // 5. PERSONALITY-DRIVEN ROOM DEFENSE & ECONOMY SCALING (6 Base Unlocked Slots ONLY!)
+    //    - GREEDY: max Door Lv.1, 1 Turret Lv.1, NO Drone/Overclock, max Shotgun Lv.1
+    //    - NERVOUS: max Door Lv.2, 1 Turret Lv.2, NO Drone/Overclock, max Shotgun Lv.2
+    //    - CAUTIOUS: max Door Lv.3, 2 Turrets Lv.2, max Shotgun Lv.2
     // =========================================================================
-    if (!r.doorBroken && r.doorHp < r.doorMaxHp * 0.62) {
+    const doorUnderSiege = r.doorFlash > 0 || (r.doorSuppressedT ?? 0) > 0;
+    const manualRepairThresh =
+      mem.personality === 'CAUTIOUS' ? 0.62 : mem.personality === 'NERVOUS' ? 0.50 : 0.38;
+    if (!r.doorBroken && !doorUnderSiege && r.doorHp < r.doorMaxHp * manualRepairThresh) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'repair' });
     }
 
@@ -1153,106 +1182,153 @@ export class BotController implements IActorController {
       else if (b.kind === 'overclock') oc++;
     }
 
+    const maxTurrets = mem.personality === 'CAUTIOUS' ? 2 : 1;
+    const maxDoorLv = mem.personality === 'CAUTIOUS' ? 3 : mem.personality === 'NERVOUS' ? 2 : 1;
+    const maxGunLv = mem.personality === 'GREEDY' ? 1 : 2;
+    const maxBedLv = mem.personality === 'CAUTIOUS' ? 3 : 2;
+
     const nextBedCost = Config.BEDS[r.bedLv + 1]?.cost ?? 99999;
     const nextDoorCost = Config.DOORS[r.doorLv + 1]?.cost ?? 99999;
     const nextGunCost = Config.GUNS[s.gunLv + 1]?.cost ?? 99999;
 
-    // Step A: Early survival & economy foundation (Bed Lv.1 + Door Lv.1 + Turret #1 + Shotgun Lv.1)
-    if (r.bedLv < 1 && s.cash >= nextBedCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
-      return;
-    }
-    if (r.doorLv < 1 && s.cash >= nextDoorCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
-      return;
-    }
-    if (tu < 1 && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
-      return;
-    }
-    if (s.gunLv < 1 && s.cash >= Config.GUNS[1].cost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'gun' });
-      return;
+    // GREEDY lagging curve: rushes Bed & Money Printers before reinforcing Door Lv.1 or Turret Lv.1
+    if (mem.personality === 'GREEDY') {
+      if (r.bedLv < 1 && s.cash >= nextBedCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+        return;
+      }
+      if (pr < 1 && emp !== -1 && s.cash >= Config.PRINTERS[0].cost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'printer' });
+        return;
+      }
+      if (r.bedLv < 2 && s.cash >= nextBedCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+        return;
+      }
+      if (r.doorLv < maxDoorLv && s.cash >= nextDoorCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
+        return;
+      }
+      if (pr < 2 && emp !== -1 && s.cash >= Config.PRINTERS[0].cost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'printer' });
+        return;
+      }
+      if (tu < maxTurrets && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
+        return;
+      }
+      if (s.gunLv < maxGunLv && s.cash >= Config.GUNS[1].cost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'gun' });
+        return;
+      }
+    } else {
+      // CAUTIOUS & NERVOUS foundation (Bed Lv.1 + Door Lv.1 + Turret #1 + Shotgun Lv.1)
+      if (r.bedLv < 1 && s.cash >= nextBedCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+        return;
+      }
+      if (r.doorLv < 1 && s.cash >= nextDoorCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
+        return;
+      }
+      if (tu < 1 && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
+        return;
+      }
+      if (s.gunLv < 1 && s.cash >= Config.GUNS[1].cost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'gun' });
+        return;
+      }
+
+      // Mid-game ramp: CAUTIOUS upgrades Door Lv.2 & Turret #2 earlier; NERVOUS invests in Bed/Printer first
+      if (mem.personality === 'CAUTIOUS' && r.doorLv < 2 && s.cash >= nextDoorCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
+        return;
+      }
+      if (r.bedLv < 2 && s.cash >= nextBedCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+        return;
+      }
+      if (pr < 1 && emp !== -1 && s.cash >= Config.PRINTERS[0].cost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'printer' });
+        return;
+      }
+      if (r.doorLv < maxDoorLv && s.cash >= nextDoorCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
+        return;
+      }
+      if (mem.personality === 'CAUTIOUS' && tu < maxTurrets && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
+        return;
+      }
+      if (mem.personality === 'CAUTIOUS' && r.doorLv < maxDoorLv && s.cash >= nextDoorCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
+        return;
+      }
+      if (r.bedLv < maxBedLv && s.cash >= nextBedCost) {
+        dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
+        return;
+      }
     }
 
-    // Step B: Core mid-game ramp (Door Lv.2, Bed Lv.2, Printer #1, Turret #2, Door Lv.3, Bed Lv.3)
-    if (mem.personality === 'GREEDY' && r.bedLv < 2 && s.cash >= nextBedCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
-      return;
-    }
-    if (r.doorLv < 2 && s.cash >= nextDoorCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
-      return;
-    }
-    if (r.bedLv < 2 && s.cash >= nextBedCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
-      return;
-    }
-    if (pr < 1 && emp !== -1 && s.cash >= Config.PRINTERS[0].cost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'printer' });
-      return;
-    }
-    if (tu < 2 && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
-      return;
-    }
-    if (r.doorLv < 3 && s.cash >= nextDoorCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
-      return;
-    }
-    if (r.bedLv < 3 && s.cash >= nextBedCost) {
-      dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
-      return;
-    }
-
-    // Step C: Fill remaining 6 base slots with balanced defense & income structures
+    // Step C: Fill remaining base slots strictly within personality caps
     if (pr < 2 && emp !== -1 && s.cash >= Config.PRINTERS[0].cost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'printer' });
       return;
     }
-    if (fr < 1 && emp !== -1 && s.cash >= Config.FROST_COILS[0].cost) {
+    if (mem.personality === 'CAUTIOUS' && fr < 1 && emp !== -1 && s.cash >= Config.FROST_COILS[0].cost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'frost' });
       return;
     }
-    if (dr < 1 && emp !== -1 && s.cash >= Config.REPAIR_DRONES[0].cost) {
+    if (mem.personality === 'CAUTIOUS' && dr < 1 && emp !== -1 && s.cash >= Config.REPAIR_DRONES[0].cost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'drone' });
       return;
     }
-    if (oc < 1 && pr + tu + fr + dr >= 3 && emp !== -1 && s.cash >= Config.OVERCLOCK_NODES[0].cost) {
+    if (
+      mem.personality === 'CAUTIOUS' &&
+      oc < 1 &&
+      pr + tu + fr + dr >= 3 &&
+      emp !== -1 &&
+      s.cash >= Config.OVERCLOCK_NODES[0].cost
+    ) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'overclock' });
       return;
     }
-    if (emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
+    if (tu < maxTurrets && emp !== -1 && s.cash >= Config.TURRETS[0].cost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'buildSlot', slotIdx: emp, kind: 'turret' });
       return;
     }
 
-    // Step D: Continuous scaling across Door, Bed, Gun, and ALL non-maxed buildings in the 6 base slots
+    // Step D: Capped upgrades bounded strictly by personality ceilings
     const upgradeSlotIdx = this.findBestUpgradeableSlot(r, s.cash, mem.personality);
     const roll = this.rng();
 
-    // Prioritize keeping Door level competitive against Monster level
-    if (!r.doorBroken && r.doorLv < 5 && s.cash >= nextDoorCost && (r.doorHp < r.doorMaxHp * 0.95 || roll < 0.36)) {
+    if (
+      !r.doorBroken &&
+      r.doorLv < maxDoorLv &&
+      s.cash >= nextDoorCost &&
+      (r.doorHp < r.doorMaxHp * 0.9 || roll < 0.32)
+    ) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
       return;
     }
-    if (upgradeSlotIdx !== -1 && roll < 0.72) {
+    if (upgradeSlotIdx !== -1 && roll < 0.68) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'upgradeSlot', slotIdx: upgradeSlotIdx });
       return;
     }
-    if (s.cash >= nextBedCost && roll < 0.86) {
+    if (r.bedLv < maxBedLv && s.cash >= nextBedCost && roll < 0.85) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
       return;
     }
-    if (s.gunLv < Config.GUNS.length - 1 && s.cash >= nextGunCost) {
+    if (s.gunLv < maxGunLv && s.cash >= nextGunCost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'gun' });
       return;
     }
     if (upgradeSlotIdx !== -1) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'upgradeSlot', slotIdx: upgradeSlotIdx });
-    } else if (s.cash >= nextDoorCost) {
+    } else if (!r.doorBroken && r.doorLv < maxDoorLv && s.cash >= nextDoorCost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'door' });
-    } else if (s.cash >= nextBedCost) {
+    } else if (r.bedLv < maxBedLv && s.cash >= nextBedCost) {
       dispatch(s.id, { type: 'buyOrUpgrade', target: 'bed' });
     }
   }
@@ -1519,6 +1595,7 @@ export class BotController implements IActorController {
         this.monsterHellRetreatElapsedT = 0;
         this.monsterHellStayT = 0;
         this.monsterPath = [];
+        world.hellZone?.lockMonsterHealCooldown?.();
         this.monsterPatrolWp = this.director.selectBiasedPatrolWaypoint(
           m.x,
           m.y,
@@ -1530,6 +1607,9 @@ export class BotController implements IActorController {
 
     // DAY Phase: retreat underground into the bottom Hell Zone (sheltered from sunlight burn)
     if (world.phase === 'DAY') {
+      if (this.monsterRetreat) {
+        world.hellZone?.lockMonsterHealCooldown?.();
+      }
       this.monsterAwareness = 'PATROL';
       this.monsterChaseTargetId = null;
       this.monsterInvestigateTimer = 0;
@@ -1663,7 +1743,7 @@ export class BotController implements IActorController {
     //    realistic hearing radius (never cross-map!). Moves to offset area.
     // =========================================================================
     if (world.noiseRipples && world.noiseRipples.length > 0) {
-      let bestRipple: { x: number; y: number; loudness: number; key: string } | null = null;
+      let bestRipple: { x: number; y: number; loudness: number; key: string; isDecoy: boolean } | null = null;
       let bestScore = -1;
       for (let i = 0; i < world.noiseRipples.length; i++) {
         const rp = world.noiseRipples[i];
@@ -1677,24 +1757,29 @@ export class BotController implements IActorController {
         const rKey = `${Math.round(rp.x / 16)},${Math.round(rp.y / 16)},${Math.round(rp.loudness)}`;
         if (rKey === this.monsterLastHeardRippleKey) continue;
 
-        const score = rp.loudness - d * 0.45;
+        const isDecoy = rp.sourceId === 'decoy';
+        const score = rp.loudness + (isDecoy ? 80 : 0) - d * 0.45;
         if (score > bestScore) {
           bestScore = score;
-          bestRipple = { x: rp.x, y: rp.y, loudness: rp.loudness, key: rKey };
+          bestRipple = { x: rp.x, y: rp.y, loudness: rp.loudness, key: rKey, isDecoy };
         }
       }
 
-      if (bestRipple && (this.monsterRoomId === null || this.monsterDoorSiegeT < 1.2)) {
-        const approx = this.computeApproximateSoundSpot(bestRipple.x, bestRipple.y, world.rooms, m);
-        this.monsterLastHeardRippleKey = bestRipple.key;
-        this.monsterAwareness = 'INVESTIGATE';
-        this.monsterInvestigateX = approx.x;
-        this.monsterInvestigateY = approx.y;
-        this.monsterInvestigateSearching = false;
-        this.monsterInvestigateTimer = 7.0; // Max travel + search window
-        this.monsterRoomId = null;
-        this.monsterDoorSiegeT = 0;
-        this.monsterPath = [];
+      if (bestRipple) {
+        const shouldInvestigate =
+          this.monsterRoomId === null || (bestRipple.isDecoy && this.monsterDoorSiegeT < 2.2);
+        if (shouldInvestigate) {
+          const approx = this.computeApproximateSoundSpot(bestRipple.x, bestRipple.y, world.rooms, m);
+          this.monsterLastHeardRippleKey = bestRipple.key;
+          this.monsterAwareness = 'INVESTIGATE';
+          this.monsterInvestigateX = approx.x;
+          this.monsterInvestigateY = approx.y;
+          this.monsterInvestigateSearching = false;
+          this.monsterInvestigateTimer = 7.0; // Max travel + search window
+          this.monsterRoomId = null;
+          this.monsterDoorSiegeT = 0;
+          this.monsterPath = [];
+        }
       }
     }
 
@@ -1781,14 +1866,14 @@ export class BotController implements IActorController {
       this.monsterAvoidT = 9.0;
       if (wasPlayerRoom) {
         if (fromTurretRepel) {
-          // Earned fortified-door repel lockout (prevents immediate door camping while Director runs 8-12s AI detour)
-          const baseCd = 21.0 / Math.max(0.85, Math.min(1.16, aggMult));
-          this.monsterPlayerTargetCooldownT = Math.max(18.5, Math.min(25.0, baseCd + this.rng() * 3.0));
+          // Earned fortified-door repel lockout aligned with the 8-12s AI detour
+          const baseCd = 10.2 / Math.max(0.92, Math.min(1.12, aggMult));
+          this.monsterPlayerTargetCooldownT = Math.max(9.0, Math.min(12.0, baseCd + this.rng() * 1.4));
         } else {
           // Natural peak release aligns cleanly with the capped 8-12s AI detour
           this.monsterPlayerTargetCooldownT = Math.max(
             this.monsterPlayerTargetCooldownT,
-            Math.max(8.5, Math.min(12.5, directive.aiDetourRemainingT || 10.0)),
+            Math.max(9.0, Math.min(12.0, directive.aiDetourRemainingT || 10.0)),
           );
         }
         this.director.notifyPlayerDoorRepelled(world, m);
@@ -1802,7 +1887,11 @@ export class BotController implements IActorController {
       this.monsterEngagedHp = m.hp;
       advanceBiasedPatrolWaypoint();
       // Keep patrol transitions crisp so detour or return-to-player starts promptly
-      this.monsterPatrolLegT = directive.aiDetourActive ? 0 : 2.0 + this.rng() * 1.4;
+      this.monsterPatrolLegT = directive.aiDetourActive
+        ? 0
+        : directive.playerInOwnRoom
+          ? 0.8 + this.rng() * 0.7
+          : 2.0 + this.rng() * 1.4;
     };
 
     // Handle Director 4-stage transition into / out of capped 8-12s AI Survivor Detour
@@ -1812,10 +1901,10 @@ export class BotController implements IActorController {
       const curOwner = curRoom ? getRoomOwner(curRoom) : undefined;
       if (curOwner?.isPlayer || this.monsterPressuredPlayerRoom) {
         this.monsterAvoidRoomId = this.monsterRoomId;
-        this.monsterAvoidT = Math.max(this.monsterAvoidT, directive.aiDetourRemainingT + 1.5);
+        this.monsterAvoidT = Math.max(this.monsterAvoidT, directive.aiDetourRemainingT);
         this.monsterPlayerTargetCooldownT = Math.max(
           this.monsterPlayerTargetCooldownT,
-          Math.max(8.5, directive.aiDetourRemainingT),
+          Math.max(9.0, directive.aiDetourRemainingT),
         );
         this.monsterPressuredPlayerRoom = false;
       }
@@ -1840,8 +1929,10 @@ export class BotController implements IActorController {
         this.monsterPath = [];
       }
       advanceBiasedPatrolWaypoint();
-      // Brief biased patrol leg into the Player's half/wing (so it stalks in naturally rather than teleport-beelining)
-      this.monsterPatrolLegT = 2.6 + this.rng() * 1.4;
+      // Keep post-detour patrol leg short when Player is inside their room so pressure resumes promptly
+      this.monsterPatrolLegT = directive.playerInOwnRoom
+        ? 0.8 + this.rng() * 0.7
+        : 2.2 + this.rng() * 1.2;
     }
     this.monsterWasDetourActive = directive.aiDetourActive;
 
@@ -1886,14 +1977,23 @@ export class BotController implements IActorController {
     if (slow) {
       // Check turret-repel (>24% max HP lost at this door) OR siege window timeout
       const curRoom = this.monsterRoomId !== null ? world.rooms[this.monsterRoomId] : null;
+      const curOwner = curRoom ? getRoomOwner(curRoom) : undefined;
+      const isAiRoom = Boolean(curOwner && !curOwner.isPlayer);
       const weakDoorAlmostBroken = Boolean(
-        curRoom && !curRoom.doorBroken && curRoom.doorLv <= 1 && curRoom.doorHp < curRoom.doorMaxHp * 0.55,
+        curRoom &&
+          !curRoom.doorBroken &&
+          ((isAiRoom && curRoom.doorHp < curRoom.doorMaxHp * 0.58) ||
+            (curRoom.doorLv <= 1 && curRoom.doorHp < curRoom.doorMaxHp * 0.55)),
       );
       const maxSiegeWindow = directive.aiDetourActive
-        ? Math.max(4.5, directive.aiDetourRemainingT + 0.5)
-        : 9.8 + aggMult * 1.6;
+        ? Math.max(5.5, directive.aiDetourRemainingT + 0.5)
+        : isAiRoom
+          ? 8.0
+          : 7.5 + aggMult * 1.4;
       const repelledByTurrets =
-        this.monsterRoomId !== null && shouldRetargetDoor(this.monsterEngagedHp, m.hp, m.maxHp);
+        this.monsterRoomId !== null &&
+        this.monsterDoorSiegeT > 0 &&
+        shouldRetargetDoor(this.monsterEngagedHp, m.hp, m.maxHp);
 
       if (
         this.monsterRoomId !== null &&
@@ -1901,8 +2001,8 @@ export class BotController implements IActorController {
       ) {
         if (
           weakDoorAlmostBroken &&
-          !directive.aiDetourActive &&
-          this.monsterDoorSiegeT < maxSiegeWindow + 2.5
+          (!directive.aiDetourActive || isAiRoom) &&
+          this.monsterDoorSiegeT < maxSiegeWindow + 3.0
         ) {
           if (m.skills.roar.cd <= 0) {
             dispatch(m.id, { type: 'useSkill', skill: 'roar' });
@@ -1950,7 +2050,7 @@ export class BotController implements IActorController {
           }
         }
 
-        // Score best AI room (favoring ones closer to Monster & avoiding immediate repeat)
+        // Score best AI room (strongly favoring lagging/damaged bot rooms so Monster can break & grow!)
         for (let i = 0; i < world.rooms.length; i++) {
           const r = world.rooms[i];
           if (!validRoom(r.id)) continue;
@@ -1962,13 +2062,16 @@ export class BotController implements IActorController {
           for (let si = 0; si < r.slots.length; si++) {
             if (r.slots[si].building?.kind === 'turret') turrets++;
           }
+          const doorDmgBonus =
+            !r.doorBroken && r.doorMaxHp > 0 ? (1 - r.doorHp / r.doorMaxHp) * 55 : 0;
           const distToDoor = Math.hypot(r.door.outX - m.x, r.door.outY - m.y);
           const score =
-            (r.doorBroken ? 120 : 0) -
-            r.doorLv * 24 -
-            turrets * 20 -
-            distToDoor * 0.09 +
-            (this.rng() - 0.5) * 28;
+            (r.doorBroken ? 140 : 0) +
+            doorDmgBonus -
+            r.doorLv * 28 -
+            turrets * 22 -
+            distToDoor * 0.08 +
+            (this.rng() - 0.5) * 24;
           if (score > bestAiScore) {
             bestAiScore = score;
             bestAiRoom = r;
@@ -1979,11 +2082,11 @@ export class BotController implements IActorController {
         // Director-selected static patrol waypoints in/near that wing instead of blindly camping an empty door!
         const playerRoamingForest =
           !directive.playerInOwnRoom && directive.playerRegion.endsWith('FOREST');
-        if (playerRoamingForest && this.rng() < 0.74) {
+        if (playerRoamingForest && this.rng() < 0.72) {
           this.monsterRoomId = null;
           this.monsterPressuredPlayerRoom = false;
           advanceBiasedPatrolWaypoint();
-          this.monsterPatrolLegT = 4.2 + this.rng() * 2.2;
+          this.monsterPatrolLegT = 4.0 + this.rng() * 2.0;
           emitAwareness(false);
           return;
         }
@@ -1995,17 +2098,27 @@ export class BotController implements IActorController {
           (aiRoomCount === 0 || playerRoom.id !== this.monsterAvoidRoomId);
 
         if (playerEligible && bestAiRoom) {
-          // Director-weighted ~70% Player tension during BUILD_UP / SUSTAIN_PEAK!
-          chosen = this.rng() < directive.playerRoomBias ? playerRoom : bestAiRoom;
+          // Director closed-loop 60%-70% Player engagement regulator!
+          if (directive.playerPressureShare < 0.65) {
+            chosen = playerRoom;
+          } else {
+            chosen = this.rng() < directive.playerRoomBias ? playerRoom : bestAiRoom;
+          }
         } else if (playerEligible) {
           chosen = playerRoom;
-        } else if (this.monsterPlayerTargetCooldownT > 0 && this.rng() < 0.55) {
-          // Player's fortified door is still on anti-camp cooldown after AI detour ended:
-          // prowl nearby corridors in Player's half of the map to maintain tension fairly!
+        } else if (
+          (this.monsterPlayerTargetCooldownT > 0 ||
+            (playerRoom !== null && playerRoom.id === this.monsterAvoidRoomId)) &&
+          (directive.playerPressureShare < 0.70 || this.rng() < 0.80)
+        ) {
+          // Player's fortified door is on anti-camp cooldown: prowl nearby corridors in Player's half
+          // rather than chaining extra AI bot door sieges that would drag Player share below 60%!
           this.monsterRoomId = null;
           this.monsterPressuredPlayerRoom = false;
           advanceBiasedPatrolWaypoint();
-          this.monsterPatrolLegT = 3.2 + this.rng() * 1.6;
+          this.monsterPatrolLegT = directive.playerInOwnRoom
+            ? 0.8 + this.rng() * 0.7
+            : 2.4 + this.rng() * 1.2;
           emitAwareness(false);
           return;
         } else if (bestAiRoom) {
@@ -2048,15 +2161,35 @@ export class BotController implements IActorController {
         const doorDy = Math.max(0, Math.abs(m.y - r.door.y) - Config.TILE);
         const doorBoxDist = Math.hypot(doorDx, doorDy);
         if (doorBoxDist > m.radius + 32) {
+          this.monsterEngagedHp = m.hp;
           follow(r.door.outX, r.door.outY);
         } else {
+          // Latch engaged HP when Monster actually arrives in door-siege range
+          if (this.monsterDoorSiegeT === 0) {
+            this.monsterEngagedHp = m.hp;
+          }
           // Actively sieging door -> face the door & accumulate siege window timer
           this.monsterSiegeActiveNow = true;
           this.monsterDoorSiegeT += dt;
           const doorAng = Math.atan2(r.door.y - m.y, r.door.x - m.x);
           this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, doorAng, 6.0 * dt);
           dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
-          if (m.skills.frenzy.cd <= 0 && aggMult >= 0.88 && !directive.aiDetourActive) {
+          const owner = getRoomOwner(r);
+          const isAiDoor = Boolean(owner && !owner.isPlayer);
+          // Use Roar to temporarily disable room turrets & Frenzy to punch through doors (including lagging AI doors!)
+          if (m.skills.roar.cd <= 0 && this.monsterDoorSiegeT >= 1.2) {
+            let hasTurret = false;
+            for (let si = 0; si < r.slots.length; si++) {
+              if (r.slots[si].building?.kind === 'turret') {
+                hasTurret = true;
+                break;
+              }
+            }
+            if (hasTurret && (isAiDoor || aggMult >= 0.85)) {
+              dispatch(m.id, { type: 'useSkill', skill: 'roar' });
+            }
+          }
+          if (m.skills.frenzy.cd <= 0 && (isAiDoor || (aggMult >= 0.86 && !directive.aiDetourActive))) {
             dispatch(m.id, { type: 'useSkill', skill: 'frenzy' });
           }
         }

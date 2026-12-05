@@ -982,7 +982,7 @@ export class GameEngine implements WorldView {
    * Emits an expanding acoustic ripple on the Canvas floor that alerts nearby woodland zombies
    * and (during NIGHT) draws the AI Monster's attention toward loud free-roaming activity.
    */
-  emitNoiseRipple(x: number, y: number, loudness: number, col = '#38bdf8', _sourceId?: string): void {
+  emitNoiseRipple(x: number, y: number, loudness: number, col = '#38bdf8', sourceId?: string): void {
     if (this.noiseRipples.length >= 16) {
       this.noiseRipples.shift();
     }
@@ -996,6 +996,7 @@ export class GameEngine implements WorldView {
       maxLife: 0.95,
       loudness,
       col,
+      sourceId,
     });
     if (isPointInForest(x, y) && loudness >= 210) {
       this.lastNoiseAlert = { x, y, timer: 4.5 };
@@ -1120,22 +1121,19 @@ export class GameEngine implements WorldView {
     for (let i = 0; i < this.zombies.length; i++) {
       if (!this.raidZombies.has(this.zombies[i].id)) ambientWoodsCount++;
     }
-    const guardSpots: Array<[number, number]> = [
-      // North Wing (4)
-      [185, -265],
-      [535, -265],
-      [275, -365],
-      [445, -365],
-      // West Wing (4)
-      [-235, 310],
-      [-375, 560],
-      [-215, 725],
-      [-325, 985],
-      // East Wing (4)
-      [955, 310],
-      [1095, 560],
-      [945, 725],
-      [1045, 985],
+    const guardSpots: Array<{ x: number; y: number; archetype: ZombieArchetype }> = [
+      // North Wing — widely spaced (>= 300px apart) so single crates never trigger dogpiles
+      { x: 120, y: -235, archetype: 'stalker' },
+      { x: 360, y: -425, archetype: 'brute' },
+      { x: 600, y: -235, archetype: 'stalker' },
+      // West Wing — widely spaced (>= 380px apart)
+      { x: -275, y: 245, archetype: 'stalker' },
+      { x: -385, y: 625, archetype: 'brute' },
+      { x: -270, y: 1015, archetype: 'stalker' },
+      // East Wing — widely spaced (>= 380px apart)
+      { x: 995, y: 245, archetype: 'stalker' },
+      { x: 1105, y: 625, archetype: 'brute' },
+      { x: 990, y: 1015, archetype: 'stalker' },
     ];
     for (
       let i = 0;
@@ -1144,19 +1142,19 @@ export class GameEngine implements WorldView {
       this.zombies.length < ZOMBIE_RAID_MAX_TOTAL;
       i++
     ) {
-      const [gx, gy] = guardSpots[i];
-      const occupied = this.zombies.some((z) => Math.hypot(z.x - gx, z.y - gy) < 44);
+      const { x: gx, y: gy, archetype } = guardSpots[i];
+      const occupied = this.zombies.some((z) => Math.hypot(z.x - gx, z.y - gy) < 60);
       if (occupied) continue;
       this.zombies.push(
-        this.createArchetypeZombie('stalker', gx, gy, i, Math.max(1, this.dayCount)),
+        this.createArchetypeZombie(archetype, gx, gy, i, Math.max(1, this.dayCount)),
       );
       ambientWoodsCount++;
     }
   }
 
   /**
-   * Instantiates a scaled Stalker or Brute zombie aligned with Player Account Level (Lv.1-30)
-   * and current match progression.
+   * Instantiates a scaled Stalker (DEAF, Sight-Only) or Brute (BLIND, Sound-Only) zombie
+   * aligned with Player Account Level (Lv.1-30) and current match progression.
    */
   private createArchetypeZombie(
     archetype: ZombieArchetype,
@@ -1199,6 +1197,7 @@ export class GameEngine implements WorldView {
         slowPct: 0,
         ambushActive: false,
         aggroNoiseT: 0,
+        heardRippleT: 0,
         aimAngle: Math.PI * 0.5,
         weaponVariant: 2,
         atkPhase: 'idle',
@@ -1214,6 +1213,7 @@ export class GameEngine implements WorldView {
     const hp = Math.round(cfg.baseHp * zScale.hpMult * (1 + dayIdx * 0.12));
     const dmg = Math.round(cfg.dmg * zScale.dmgMult * (1 + dayIdx * 0.06));
     const spd = Math.round(cfg.patrolSpd * zScale.spdMult);
+    const baseHeading = seedIdx % 2 === 0 ? 0 : Math.PI;
     return {
       id,
       x,
@@ -1237,12 +1237,15 @@ export class GameEngine implements WorldView {
       slowPct: 0,
       ambushActive: false,
       aggroNoiseT: 0,
-      aimAngle: seedIdx % 2 === 0 ? 0 : Math.PI,
+      sightRange: cfg.sightRange,
+      visionHalfAngle: cfg.visionHalfAngle,
+      patrolSweepPhase: seedIdx * 1.45,
+      aimAngle: baseHeading,
       weaponVariant: (seedIdx % 2) as 0 | 1,
       atkPhase: 'idle',
       atkPhaseT: 0,
       atkWindupDur: cfg.windupDur,
-      atkHeading: seedIdx % 2 === 0 ? 0 : Math.PI,
+      atkHeading: baseHeading,
       lungeX: 0,
       lungeY: 0,
     };
@@ -2005,6 +2008,7 @@ export class GameEngine implements WorldView {
           hellHealCooldownT: 0,
           hellHealingActive: false,
           playerTargetCooldownT: 0,
+          killCount: 0,
           hpSpoilsCrossedMask: 0,
         };
       }
@@ -3174,7 +3178,10 @@ export class GameEngine implements WorldView {
     const extraLevels = Math.max(0, safeLv - (Config.MONSTERS.length - 1));
     const highLevelMult = extraLevels > 0 ? 1 + extraLevels * 0.2 : 1;
     const accountHpMult = this.monsterScaling.hpMult;
-    return Math.round(baseCfgHp * accountHpMult * (1 + safeLv * MONSTER_HP_LEVEL_BONUS) * highLevelMult);
+    const killHpMult = 1 + (this.monster?.killCount ?? 0) * Config.MONSTER_BOT_KILL_HP_BONUS_PCT;
+    return Math.round(
+      baseCfgHp * accountHpMult * killHpMult * (1 + safeLv * MONSTER_HP_LEVEL_BONUS) * highLevelMult,
+    );
   }
 
   private hasClearDoorWallLineOfSight(x1: number, y1: number, x2: number, y2: number): boolean {
@@ -4303,8 +4310,23 @@ export class GameEngine implements WorldView {
       (m.siegeArmorT ?? 0) > 0 && (opts?.fromTurretOrGun || opts?.fromFirearm)
         ? 1 - this.monsterScaling.siegeArmorDr
         : 1;
-    const scaledAmount = firearmAdjusted * siegeArmorMult;
-    const dealt = Math.min(m.hp, scaledAmount);
+    let scaledAmount = firearmAdjusted * siegeArmorMult;
+
+    // Bot-vs-Boss Protection: AI Survivor bot turrets & weapons may REPEL the Monster to defend their rooms,
+    // NEVER melt or assassinate it off-screen! Human Player is always the decisive killer.
+    let dealt: number;
+    if (!fromPlayer && !m.isPlayer) {
+      scaledAmount *= Config.BOT_MONSTER_DMG_MULT;
+      const botFloorHp = Math.max(1, Math.ceil(m.maxHp * Config.BOT_MONSTER_NONLETHAL_FLOOR_PCT));
+      if (m.hp <= botFloorHp) {
+        m.hitT = Math.max(m.hitT, 0.1);
+        return 0;
+      }
+      dealt = Math.min(m.hp - botFloorHp, scaledAmount);
+    } else {
+      dealt = Math.min(m.hp, scaledAmount);
+    }
+
     m.hp = Math.max(0, m.hp - dealt);
     m.hitT = 0.14;
     m.outOfCombatT = 0;
@@ -4756,8 +4778,19 @@ export class GameEngine implements WorldView {
 
     const m = this.monster;
     if (m && m.hp > 0) {
+      m.killCount = (m.killCount ?? 0) + 1;
       m.evolutionStage += 1;
       m.scale = Number((1 + m.evolutionStage * 0.08).toFixed(4));
+
+      // Meaningful Monster Growth from eliminating Survivors (permanent HP/damage boost + major XP surge + modest heal)
+      const boostedMaxHp = this.getScaledMonsterLevelHp(m.lv);
+      const scaledMaxHp = this.monsterSkillEngine.applyMonsterLevelMaxHp(m, boostedMaxHp);
+      const baseCfg = Config.MONSTERS[Math.min(m.lv, Config.MONSTERS.length - 1)];
+      const killDmgMult = 1 + m.killCount * Config.MONSTER_BOT_KILL_DMG_BONUS_PCT;
+      m.dmg = Math.max(12, Math.round(baseCfg.dmg * this.monsterScaling.dmgMult * killDmgMult));
+      m.hp = Math.min(scaledMaxHp, m.hp + Math.round(scaledMaxHp * Config.MONSTER_BOT_KILL_HEAL_PCT));
+      this.addMonsterXp(Config.MONSTER_BOT_KILL_XP);
+
       this.shockwaves.push({
         x: m.x,
         y: m.y,
@@ -4766,8 +4799,11 @@ export class GameEngine implements WorldView {
         col: '#f43f5e',
         a: 0.9,
       });
-      this.spawnFloat(m.x, m.y - 42, `EVOLVED STAGE ${m.evolutionStage}!`, '#f43f5e');
-      this.onEventFeed?.(`${m.name} evolved (Stage ${m.evolutionStage})!`, 'danger');
+      this.spawnFloat(m.x, m.y - 42, `DEVOUR! STAGE ${m.evolutionStage} (+POWER)`, '#f43f5e');
+      this.onEventFeed?.(
+        `${m.name} eliminated ${s.name} and grew stronger (Lv.${m.lv + 1})!`,
+        'danger',
+      );
 
       if (m.evolutionStage === 1 || m.evolutionStage === 2) {
         if (!this.monsterEvoOffer.resolved && this.monsterEvoOffer.options.length > 0) {
@@ -5604,7 +5640,8 @@ export class GameEngine implements WorldView {
       // Never full-heal on evolution: raise max HP (preserving thick_hide) and grant flat +18% heal
       const scaledMaxHp = this.monsterSkillEngine.applyMonsterLevelMaxHp(m, levelMaxHp);
       m.hp = Math.min(scaledMaxHp, m.hp + Math.round(levelMaxHp * Config.MONSTER_EVOLVE_HEAL_PCT));
-      m.dmg = Math.max(12, Math.round(cfg.dmg * this.monsterScaling.dmgMult));
+      const killDmgMult = 1 + (m.killCount ?? 0) * Config.MONSTER_BOT_KILL_DMG_BONUS_PCT;
+      m.dmg = Math.max(12, Math.round(cfg.dmg * this.monsterScaling.dmgMult * killDmgMult));
       m.speed = cfg.spd;
       this.monsterSkillEngine.onMonsterLevelUp(m.lv + 1);
       this.audio.play('day');
@@ -6761,7 +6798,38 @@ export class GameEngine implements WorldView {
       }
     }
 
-    // 2. Woodland Zombies (Stalker ambushers across all 3 wings + Director Peak / Raid Brutes & Stalkers)
+    // 2. Woodland Zombies — Asymmetric Senses & Strict Simultaneous Nearby Aggro Cap:
+    //    - STALKER (Fast Woodland Zombie) = DEAF, Sight-Only (ignores all Sound Ripples; directional LOS cone)
+    //    - BRUTE (Heavy/Big Zombie) = BLIND, Sound-Only (ignores direct LOS; slowly lumbers toward Sound Ripples)
+    //    - Anti-Swarm Cap: at most WOODS_MAX_SIMULTANEOUS_AGGRO (2) ambient zombies can aggro near a survivor at once
+    const survCount = this.survivors.length;
+    const survAggroCounts = new Array<number>(survCount).fill(0);
+    const aggroCapR = Config.WOODS_AGGRO_CAP_RADIUS;
+
+    // Pre-pass: count already-engaged ambient forest zombies near each alive survivor
+    for (let i = 0; i < this.zombies.length; i++) {
+      const z = this.zombies[i];
+      if (!z.alive || this.raidZombies.has(z.id)) continue;
+      const engaged = Boolean(
+        z.ambushActive || (z.aggroNoiseT ?? 0) > 0 || (z.atkPhase && z.atkPhase !== 'idle'),
+      );
+      if (!engaged) continue;
+      for (let si = 0; si < survCount; si++) {
+        const s = this.survivors[si];
+        if (!s.alive) continue;
+        if (Math.hypot(s.x - z.x, s.y - z.y) <= aggroCapR) {
+          survAggroCounts[si]++;
+        }
+      }
+    }
+
+    const wrapZombieAngle = (a: number): number => {
+      let out = a;
+      while (out > Math.PI) out -= Math.PI * 2;
+      while (out < -Math.PI) out += Math.PI * 2;
+      return out;
+    };
+
     for (let i = 0; i < this.zombies.length; i++) {
       const z = this.zombies[i];
       if (!z.alive) continue;
@@ -6773,6 +6841,9 @@ export class GameEngine implements WorldView {
       }
       if ((z.aggroNoiseT ?? 0) > 0) {
         z.aggroNoiseT = Math.max(0, (z.aggroNoiseT ?? 0) - dt);
+      }
+      if ((z.heardRippleT ?? 0) > 0) {
+        z.heardRippleT = Math.max(0, (z.heardRippleT ?? 0) - dt);
       }
       z.lungeX = (z.lungeX ?? 0) * Math.exp(-12 * dt);
       z.lungeY = (z.lungeY ?? 0) * Math.exp(-12 * dt);
@@ -6796,7 +6867,7 @@ export class GameEngine implements WorldView {
         ? Config.ZOMBIE_ARCHETYPES.brute.windupDur
         : Config.ZOMBIE_ARCHETYPES.stalker.windupDur;
 
-      // Step 3-phase attack FSM for ambient Stalkers
+      // Step 3-phase attack FSM for ambient zombies
       if (z.atkPhase && z.atkPhase !== 'idle') {
         z.atkPhaseT = Math.max(0, (z.atkPhaseT ?? 0) - dt);
         if (z.atkPhaseT <= 0) {
@@ -6815,36 +6886,7 @@ export class GameEngine implements WorldView {
         continue;
       }
 
-      // Stalker Woodland Ambush — wider sensing + sprints at forest targets to force Dodge or Gunfire Sound Ripples!
-      let target: Survivor | null = null;
-      let bestDist = isBrute ? 220 : Config.ZOMBIE_ARCHETYPES.stalker.aggroRange;
-      for (let si = 0; si < this.survivors.length; si++) {
-        const s = this.survivors[si];
-        if (!s.alive || this.inOwnRoom(s)) continue;
-        const d = Math.hypot(s.x - z.x, s.y - z.y);
-        if (!isPointInForest(s.x, s.y) && d > 115) continue;
-        if (d < bestDist) {
-          bestDist = d;
-          target = s;
-        }
-      }
-
-      // Acoustic aggro: gunfire & crate breaks draw Stalkers rapidly toward Sound Ripples!
-      if (!target && this.noiseRipples.length > 0) {
-        let bestNoiseD = Infinity;
-        for (let ri = 0; ri < this.noiseRipples.length; ri++) {
-          const rp = this.noiseRipples[ri];
-          const nd = Math.hypot(rp.x - z.x, rp.y - z.y);
-          if (nd <= rp.loudness * 1.15 && nd < bestNoiseD) {
-            bestNoiseD = nd;
-            z.aggroNoiseT = 4.2;
-            z.noiseTargetX = rp.x;
-            z.noiseTargetY = rp.y;
-          }
-        }
-      }
-      const hasNoiseLead = !target && (z.aggroNoiseT ?? 0) > 0 && z.noiseTargetX !== undefined && z.noiseTargetY !== undefined;
-
+      const wasEngaged = Boolean(z.ambushActive || (z.aggroNoiseT ?? 0) > 0);
       const keepOutsideMansion = () => {
         if (!isPointInMansion(z.x, z.y)) return;
         const distTop = Math.abs(z.y);
@@ -6860,61 +6902,222 @@ export class GameEngine implements WorldView {
       };
 
       const slowMult = (z.slowT ?? 0) > 0 ? Math.max(0.5, 1 - (z.slowPct ?? 0)) : 1;
-      const stalkerSprintSpd = Math.round(
-        Config.ZOMBIE_ARCHETYPES.stalker.sprintSpd * this.zombieScaling.spdMult,
-      );
 
-      if (target) {
-        z.ambushActive = !isBrute;
-        const dx = target.x - z.x;
-        const dy = target.y - z.y;
-        const d = Math.max(0.001, Math.hypot(dx, dy));
-        z.aimAngle = Math.atan2(dy, dx);
-        if (Math.abs(dx) > 1) z.facing = dx > 0 ? 1 : -1;
+      if (!isBrute) {
+        // =====================================================================
+        // STALKER (Fast Woodland Zombie) = 100% DEAF, SIGHT-ONLY!
+        // Completely ignores ALL Sound Ripples (gunfire, crates, shrines, decoys).
+        // Aggros ONLY when an exposed survivor enters its directional vision cone + LOS.
+        // =====================================================================
+        z.aggroNoiseT = 0;
+        z.noiseTargetX = undefined;
+        z.noiseTargetY = undefined;
 
-        if (d <= (isBrute ? 44 : 38) && z.atkCd <= 0) {
-          z.atkPhase = 'windup';
-          z.atkWindupDur = windupDur;
-          z.atkPhaseT = windupDur;
-          z.atkHeading = z.aimAngle;
-          if (target.isPlayer) {
-            this.audio.play('clubWindup', isBrute ? 0.92 : 0.72);
+        const sightRange = z.sightRange ?? Config.ZOMBIE_ARCHETYPES.stalker.sightRange;
+        const baseHalfAng = z.visionHalfAngle ?? Config.ZOMBIE_ARCHETYPES.stalker.visionHalfAngle;
+        const coneHalfAng = z.ambushActive ? Math.min(1.05, baseHalfAng * 1.32) : baseHalfAng;
+        const bodyBump = Config.ZOMBIE_ARCHETYPES.stalker.bodyBumpRange;
+        const heading = z.aimAngle ?? (z.facing >= 0 ? 0 : Math.PI);
+
+        let target: Survivor | null = null;
+        let targetIdx = -1;
+        let bestDist = sightRange;
+
+        for (let si = 0; si < survCount; si++) {
+          const s = this.survivors[si];
+          if (!s.alive || this.inOwnRoom(s)) continue;
+          const dx = s.x - z.x;
+          const dy = s.y - z.y;
+          const d = Math.hypot(dx, dy);
+          if (d > bestDist) continue;
+          if (!isPointInForest(s.x, s.y) && d > 115) continue;
+
+          // Anti-swarm cap: never allow >2 simultaneous ambient zombies to dogpile the same survivor
+          if (!wasEngaged && survAggroCounts[si] >= Config.WOODS_MAX_SIMULTANEOUS_AGGRO) {
+            continue;
           }
-        } else if (d > 24) {
-          const chaseSpd = (isBrute ? z.speed : stalkerSprintSpd) * slowMult;
-          const step = chaseSpd * dt;
-          this.nav.moveWithCollision(z, (dx / d) * step, (dy / d) * step, this.rooms, false);
-          keepOutsideMansion();
-          z.walkPhase += dt * (isBrute ? 6.4 : 11.2);
+
+          // Directional vision cone check (plus tight 34px physical body-bump if touched from behind)
+          const angToTarget = Math.atan2(dy, dx);
+          const angDiff = Math.abs(wrapZombieAngle(angToTarget - heading));
+          if (angDiff > coneHalfAng && d > bodyBump) continue;
+
+          // Strict Line-of-Sight: trees and walls block Stalker vision!
+          if (!this.nav.hasLineOfSight(z.x, z.y, s.x, s.y, this.rooms)) continue;
+
+          bestDist = d;
+          target = s;
+          targetIdx = si;
         }
-      } else if (hasNoiseLead) {
-        z.ambushActive = !isBrute;
-        const ndx = z.noiseTargetX! - z.x;
-        const ndy = z.noiseTargetY! - z.y;
-        const nd = Math.hypot(ndx, ndy);
-        if (nd > 18) {
-          const step = (isBrute ? z.speed : stalkerSprintSpd * 0.88) * slowMult * dt;
-          this.nav.moveWithCollision(z, (ndx / nd) * step, (ndy / nd) * step, this.rooms, false);
-          keepOutsideMansion();
-          if (Math.abs(ndx) > 1) z.facing = ndx > 0 ? 1 : -1;
-          z.aimAngle = Math.atan2(ndy, ndx);
-          z.walkPhase += dt * (isBrute ? 5.8 : 9.4);
+
+        const stalkerSprintSpd = Math.round(
+          Config.ZOMBIE_ARCHETYPES.stalker.sprintSpd * this.zombieScaling.spdMult,
+        );
+
+        if (target) {
+          if (!wasEngaged && targetIdx >= 0) {
+            survAggroCounts[targetIdx]++;
+          }
+          z.ambushActive = true;
+          const dx = target.x - z.x;
+          const dy = target.y - z.y;
+          const d = Math.max(0.001, Math.hypot(dx, dy));
+          z.aimAngle = Math.atan2(dy, dx);
+          if (Math.abs(dx) > 1) z.facing = dx > 0 ? 1 : -1;
+
+          if (d <= 38 && z.atkCd <= 0) {
+            z.atkPhase = 'windup';
+            z.atkWindupDur = windupDur;
+            z.atkPhaseT = windupDur;
+            z.atkHeading = z.aimAngle;
+            if (target.isPlayer) {
+              this.audio.play('clubWindup', 0.72);
+            }
+          } else if (d > 24) {
+            const step = stalkerSprintSpd * slowMult * dt;
+            this.nav.moveWithCollision(z, (dx / d) * step, (dy / d) * step, this.rooms, false);
+            keepOutsideMansion();
+            z.walkPhase += dt * 11.2;
+          }
         } else {
-          z.aggroNoiseT = 0;
+          z.ambushActive = false;
+          // Calm return to home clearing + gentle sweeping sight cone scan so players can flank it!
+          const hdx = z.homeX - z.x;
+          const hdy = z.homeY - z.y;
+          const hd = Math.hypot(hdx, hdy);
+          if (hd > 14) {
+            const step = z.speed * 0.54 * slowMult * dt;
+            this.nav.moveWithCollision(z, (hdx / hd) * step, (hdy / hd) * step, this.rooms, false);
+            keepOutsideMansion();
+            if (Math.abs(hdx) > 1) z.facing = hdx > 0 ? 1 : -1;
+            z.aimAngle = Math.atan2(hdy, hdx);
+            z.walkPhase += dt * 4.4;
+          } else {
+            z.patrolSweepPhase = (z.patrolSweepPhase ?? 0) + dt * 0.85;
+            const baseAng = z.homeX < 0 ? 0 : z.homeX > Config.WORLD_W ? Math.PI : Math.PI * 0.5;
+            z.aimAngle = wrapZombieAngle(baseAng + Math.sin(z.patrolSweepPhase) * 1.15);
+            z.facing = Math.cos(z.aimAngle) >= 0 ? 1 : -1;
+          }
         }
       } else {
+        // =====================================================================
+        // BRUTE (Heavy/Big Zombie) = 100% BLIND, SOUND-ONLY!
+        // Completely blind: NEVER aggros from line-of-sight or visual proximity alone.
+        // Slowly lumbers toward nearby Sound Ripples (gunfire, crates, shrines, decoys).
+        // =====================================================================
         z.ambushActive = false;
-        // Gentle idle prowl back toward home crate clearing
-        const hdx = z.homeX - z.x;
-        const hdy = z.homeY - z.y;
-        const hd = Math.hypot(hdx, hdy);
-        if (hd > 14) {
-          const step = z.speed * 0.56 * slowMult * dt;
-          this.nav.moveWithCollision(z, (hdx / hd) * step, (hdy / hd) * step, this.rooms, false);
-          keepOutsideMansion();
-          if (Math.abs(hdx) > 1) z.facing = hdx > 0 ? 1 : -1;
-          z.aimAngle = Math.atan2(hdy, hdx);
-          z.walkPhase += dt * 4.4;
+
+        if (this.noiseRipples.length > 0) {
+          let bestNoiseD = Infinity;
+          let heardRp: NoiseRipple | null = null;
+          for (let ri = 0; ri < this.noiseRipples.length; ri++) {
+            const rp = this.noiseRipples[ri];
+            if (rp.life < rp.maxLife * 0.2) continue;
+            const hearRange = Math.min(
+              Config.ZOMBIE_ARCHETYPES.brute.hearRange,
+              Math.max(195, rp.loudness * 1.15),
+            );
+            const nd = Math.hypot(rp.x - z.x, rp.y - z.y);
+            if (nd <= hearRange && nd < bestNoiseD) {
+              bestNoiseD = nd;
+              heardRp = rp;
+            }
+          }
+
+          if (heardRp) {
+            // Respect anti-swarm cap near the sound source
+            let blockedByCap = false;
+            let nearestSurvIdx = -1;
+            let nearestSurvD: number = aggroCapR;
+            for (let si = 0; si < survCount; si++) {
+              const s = this.survivors[si];
+              if (!s.alive) continue;
+              const sd = Math.hypot(s.x - heardRp.x, s.y - heardRp.y);
+              if (sd < nearestSurvD) {
+                nearestSurvD = sd;
+                nearestSurvIdx = si;
+              }
+            }
+            if (
+              !wasEngaged &&
+              nearestSurvIdx >= 0 &&
+              survAggroCounts[nearestSurvIdx] >= Config.WOODS_MAX_SIMULTANEOUS_AGGRO
+            ) {
+              blockedByCap = true;
+            }
+
+            if (!blockedByCap) {
+              if (!wasEngaged && nearestSurvIdx >= 0) {
+                survAggroCounts[nearestSurvIdx]++;
+              }
+              z.aggroNoiseT = 5.4;
+              z.noiseTargetX = heardRp.x;
+              z.noiseTargetY = heardRp.y;
+              z.heardRippleT = 1.25;
+            }
+          }
+        }
+
+        const hasNoiseLead =
+          (z.aggroNoiseT ?? 0) > 0 &&
+          z.noiseTargetX !== undefined &&
+          z.noiseTargetY !== undefined;
+
+        if (hasNoiseLead) {
+          // If an exposed survivor is right in melee smash range along its sound path, swing heavily!
+          let meleeVictim: Survivor | null = null;
+          let meleeBestD = 44;
+          for (let si = 0; si < survCount; si++) {
+            const s = this.survivors[si];
+            if (!s.alive || this.inOwnRoom(s)) continue;
+            const sd = Math.hypot(s.x - z.x, s.y - z.y);
+            if (sd <= meleeBestD) {
+              meleeBestD = sd;
+              meleeVictim = s;
+            }
+          }
+
+          if (meleeVictim && z.atkCd <= 0) {
+            const mdx = meleeVictim.x - z.x;
+            const mdy = meleeVictim.y - z.y;
+            z.aimAngle = Math.atan2(mdy, mdx);
+            if (Math.abs(mdx) > 1) z.facing = mdx > 0 ? 1 : -1;
+            z.atkPhase = 'windup';
+            z.atkWindupDur = windupDur;
+            z.atkPhaseT = windupDur;
+            z.atkHeading = z.aimAngle;
+            if (meleeVictim.isPlayer) {
+              this.audio.play('clubWindup', 0.92);
+            }
+          } else {
+            const ndx = z.noiseTargetX! - z.x;
+            const ndy = z.noiseTargetY! - z.y;
+            const nd = Math.hypot(ndx, ndy);
+            if (nd > 18) {
+              const lumberSpd = z.speed * 0.88 * slowMult;
+              const step = lumberSpd * dt;
+              this.nav.moveWithCollision(z, (ndx / nd) * step, (ndy / nd) * step, this.rooms, false);
+              keepOutsideMansion();
+              if (Math.abs(ndx) > 1) z.facing = ndx > 0 ? 1 : -1;
+              z.aimAngle = Math.atan2(ndy, ndx);
+              z.walkPhase += dt * 5.2;
+            } else {
+              z.aggroNoiseT = 0;
+            }
+          }
+        } else {
+          // Completely blind idle state: lumbers calmly back to home clearing, ignoring silent passersby
+          const hdx = z.homeX - z.x;
+          const hdy = z.homeY - z.y;
+          const hd = Math.hypot(hdx, hdy);
+          if (hd > 16) {
+            const step = z.speed * 0.44 * slowMult * dt;
+            this.nav.moveWithCollision(z, (hdx / hd) * step, (hdy / hd) * step, this.rooms, false);
+            keepOutsideMansion();
+            if (Math.abs(hdx) > 1) z.facing = hdx > 0 ? 1 : -1;
+            z.aimAngle = Math.atan2(hdy, hdx);
+            z.walkPhase += dt * 3.4;
+          }
         }
       }
     }

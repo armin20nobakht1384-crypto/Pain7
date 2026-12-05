@@ -333,6 +333,13 @@ export interface WoodlandZombie {
   atkHeading?: number;
   lungeX?: number;
   lungeY?: number;
+  /** Stalker directional sight cone properties (for Canvas 2D visual cue) */
+  sightRange?: number;
+  visionHalfAngle?: number;
+  /** Brute acoustic ear-wave reaction pulse timer (for Canvas 2D visual cue) */
+  heardRippleT?: number;
+  /** Idle prowl sweep phase for Stalker directional cone scanning */
+  patrolSweepPhase?: number;
 }
 
 export type MonsterAwarenessState = 'PATROL' | 'INVESTIGATE' | 'CHASE';
@@ -447,6 +454,8 @@ export interface Monster {
   hellHealingActive?: boolean;
   /** Remaining Player-Target Cooldown preventing back-to-back door camping */
   playerTargetCooldownT?: number;
+  /** Number of Survivors eliminated by the Monster (drives permanent kill growth scaling) */
+  killCount?: number;
   /** Bitmask tracking one-time HP threshold spoil drops (75% = 1, 50% = 2, 25% = 4) */
   hpSpoilsCrossedMask?: number;
   /** Internal hidden AI Director sawtooth speed multiplier (never displayed in UI) */
@@ -585,6 +594,7 @@ export interface NoiseRipple {
   maxLife: number;
   loudness: number; // Hearing radius for zombies/monster
   col: string;
+  sourceId?: string;
 }
 
 export interface ForestShrine {

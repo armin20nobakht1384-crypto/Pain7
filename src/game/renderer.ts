@@ -908,9 +908,72 @@ export class Renderer25D {
       const r = z.radius;
       const isWindup = z.atkPhase === 'windup';
       const isStrike = z.atkPhase === 'strike';
+      const isStunned = (z.stunT ?? 0) > 0;
       const windupDur = Math.max(0.08, z.atkWindupDur ?? (isBrute ? 0.64 : 0.3));
       const windupP = isWindup ? 1 - Math.max(0, Math.min(1, (z.atkPhaseT ?? 0) / windupDur)) : 0;
       const heading = isWindup || isStrike ? (z.atkHeading ?? z.aimAngle ?? (z.facing >= 0 ? 0 : Math.PI)) : (z.aimAngle ?? (z.facing >= 0 ? 0 : Math.PI));
+
+      // 0. Asymmetric Sense Visual Cues inside Clear Vision Halo:
+      //    - Stalker (DEAF, Sight-Only): readable directional lime-yellow vision cone beam ahead
+      //    - Brute (BLIND, Sound-Only): pulsing concentric acoustic listening arcs around head
+      if (!isBrute && !isRaid && !isWindup && !isStunned) {
+        const coneR = z.ambushActive ? 105 : 82;
+        const halfSpread = z.visionHalfAngle ?? 0.66;
+        ctx.save();
+        ctx.translate(z.x, z.y);
+        ctx.fillStyle = z.ambushActive
+          ? 'rgba(250, 204, 21, 0.14)'
+          : 'rgba(190, 242, 100, 0.08)';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, coneR, heading - halfSpread, heading + halfSpread);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = z.ambushActive
+          ? 'rgba(253, 224, 71, 0.42)'
+          : 'rgba(163, 230, 53, 0.24)';
+        ctx.lineWidth = z.ambushActive ? 1.4 : 1.0;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, coneR, heading - halfSpread, heading + halfSpread);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      } else if (isBrute && !isStunned) {
+        const listeningActive = (z.aggroNoiseT ?? 0) > 0 || (z.heardRippleT ?? 0) > 0;
+        const wavePhase = (t * (listeningActive ? 2.4 : 1.15) + z.id * 0.37) % 1;
+        const waveR1 = r + 6 + wavePhase * (listeningActive ? 24 : 14);
+        const waveR2 = r + 6 + ((wavePhase + 0.5) % 1) * (listeningActive ? 24 : 14);
+        const alpha1 = (1 - wavePhase) * (listeningActive ? 0.58 : 0.28);
+        const alpha2 = (1 - ((wavePhase + 0.5) % 1)) * (listeningActive ? 0.58 : 0.28);
+        ctx.save();
+        ctx.translate(z.x, z.y);
+        ctx.lineWidth = listeningActive ? 1.8 : 1.2;
+        // Twin lateral ear-wave sonar arcs on left & right of Brute's head heading
+        const leftEar = heading - Math.PI * 0.5;
+        const rightEar = heading + Math.PI * 0.5;
+        ctx.strokeStyle = listeningActive
+          ? `rgba(56, 189, 248, ${alpha1.toFixed(3)})`
+          : `rgba(251, 146, 60, ${alpha1.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(0, 0, waveR1, leftEar - 0.55, leftEar + 0.55);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 0, waveR1, rightEar - 0.55, rightEar + 0.55);
+        ctx.stroke();
+
+        ctx.strokeStyle = listeningActive
+          ? `rgba(253, 224, 71, ${alpha2.toFixed(3)})`
+          : `rgba(251, 146, 60, ${alpha2.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(0, 0, waveR2, leftEar - 0.5, leftEar + 0.5);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 0, waveR2, rightEar - 0.5, rightEar + 0.5);
+        ctx.stroke();
+        ctx.restore();
+      }
 
       // 1. Readable Ground Smash Telegraph Cone during Wind-Up (wider, heavier crimson-amber cone for Brutes!)
       if (isWindup) {
@@ -959,7 +1022,6 @@ export class Renderer25D {
       const zy = z.y + (z.lungeY ?? 0) * 0.45;
       const stride = Math.sin(z.walkPhase);
       const isHit = z.hitT > 0;
-      const isStunned = (z.stunT ?? 0) > 0;
       const isSlowed = (z.slowT ?? 0) > 0;
 
       // Frost slow & Raid attacking-door urgency ring
@@ -1111,11 +1173,33 @@ export class Renderer25D {
         ctx.lineTo(r * 0.25, r * 0.46);
         ctx.stroke();
 
-        // Brute eyes (molten amber -> crimson flare on slam windup)
-        ctx.fillStyle = isWindup ? '#ff1744' : '#fb923c';
+        // Bolted Blind Iron Visor / Stitched Blindfold Plate (unmistakably BLIND inside clear vision!)
+        ctx.fillStyle = isHit ? '#e2e8f0' : '#1e293b';
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = 1.25;
+        this.roundedRectPath(ctx, r * 0.28, -r * 0.42, r * 0.32, r * 0.84, 2.2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Crossed blind-wrap rivet seam & acoustic ear-horns on helmet sides
+        ctx.strokeStyle = (z.aggroNoiseT ?? 0) > 0 ? '#38bdf8' : '#f97316';
+        ctx.lineWidth = 1.3;
         ctx.beginPath();
-        ctx.arc(r * 0.44, -r * 0.22, isWindup ? 2.1 : 1.65, 0, TWO_PI);
-        ctx.arc(r * 0.44, r * 0.22, isWindup ? 2.1 : 1.65, 0, TWO_PI);
+        ctx.moveTo(r * 0.36, -r * 0.28);
+        ctx.lineTo(r * 0.52, -r * 0.12);
+        ctx.moveTo(r * 0.52, -r * 0.28);
+        ctx.lineTo(r * 0.36, -r * 0.12);
+        ctx.moveTo(r * 0.36, r * 0.12);
+        ctx.lineTo(r * 0.52, r * 0.28);
+        ctx.moveTo(r * 0.52, r * 0.12);
+        ctx.lineTo(r * 0.36, r * 0.28);
+        ctx.stroke();
+
+        // Acoustic side-ear horns
+        ctx.fillStyle = (z.aggroNoiseT ?? 0) > 0 ? '#38bdf8' : '#fb923c';
+        ctx.beginPath();
+        ctx.arc(r * 0.14, -r * 0.52, 2.2, 0, TWO_PI);
+        ctx.arc(r * 0.14, r * 0.52, 2.2, 0, TWO_PI);
         ctx.fill();
       } else {
         // === ARCHETYPE 1: STALKER (Fast Woodland Ambusher) ===
@@ -1228,10 +1312,16 @@ export class Renderer25D {
         ctx.arc(r * 0.02, 0, r * 0.4, 1.45, 4.83);
         ctx.fill();
 
-        ctx.fillStyle = isWindup ? '#ff1744' : '#fef08a';
+        // Piercing glowing predator sight-eyes + forward ocular glint (Sight-Only, Deaf)
+        ctx.fillStyle = isWindup ? '#ff1744' : z.ambushActive ? '#fde047' : '#bef264';
         ctx.beginPath();
-        ctx.arc(r * 0.54, -r * 0.19, isWindup ? 1.75 : 1.4, 0, TWO_PI);
-        ctx.arc(r * 0.54, r * 0.19, isWindup ? 1.75 : 1.4, 0, TWO_PI);
+        ctx.ellipse(r * 0.56, -r * 0.20, isWindup ? 2.3 : 1.9, 1.35, -0.22, 0, TWO_PI);
+        ctx.ellipse(r * 0.56, r * 0.20, isWindup ? 2.3 : 1.9, 1.35, 0.22, 0, TWO_PI);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(r * 0.62, -r * 0.20, 0.75, 0, TWO_PI);
+        ctx.arc(r * 0.62, r * 0.20, 0.75, 0, TWO_PI);
         ctx.fill();
       }
 

@@ -42,14 +42,28 @@ test('Account Level Scaling (Lv.1-30) & Non-Pushover Survivability', () => {
   assert.ok(s15.spdMult > s1.spdMult && s30.spdMult > s15.spdMult, 'Speed multiplier must scale smoothly from Lv.1 to Lv.30');
   assert.equal(s30.accountLevel, 30);
 
-  // Ambient Stalkers at Lv.1 vs Lv.30
+  // Ambient forest zombies at Lv.1 vs Lv.30 (mixed widely-spaced Stalkers & Brutes)
   const engLv1 = createTestEngine(1);
   const engLv30 = createTestEngine(30);
-  const lv1Stalkers = engLv1.zombies.filter((z) => z.alive);
-  const lv30Stalkers = engLv30.zombies.filter((z) => z.alive);
+  const lv1Alive = engLv1.zombies.filter((z) => z.alive);
+  const lv1Stalkers = lv1Alive.filter((z) => z.archetype === 'stalker');
+  const lv1Brutes = lv1Alive.filter((z) => z.archetype === 'brute');
+  const lv30Stalkers = engLv30.zombies.filter((z) => z.alive && z.archetype === 'stalker');
 
-  assert.ok(lv1Stalkers.length >= 4, 'Ambient forest Stalkers must populate the woods');
-  assert.ok(lv1Stalkers.every((z) => z.archetype === 'stalker'), 'Ambient forest spawns must be Stalkers');
+  assert.ok(lv1Stalkers.length >= 4, 'Ambient forest must populate sight-based Stalkers');
+  assert.ok(lv1Brutes.length >= 2, 'Ambient forest must populate blind sound-based Brutes');
+
+  // Verify wide spawn spacing so looting a single crate never triggers a clustered 4-zombie dogpile
+  for (let i = 0; i < lv1Alive.length; i++) {
+    for (let j = i + 1; j < lv1Alive.length; j++) {
+      const dist = Math.hypot(lv1Alive[i].x - lv1Alive[j].x, lv1Alive[i].y - lv1Alive[j].y);
+      assert.ok(
+        dist >= 220,
+        `Ambient forest spawns must be spread out (>=220px), found ${dist.toFixed(1)}px between #${i} and #${j}`,
+      );
+    }
+  }
+
   const baseGunDmg = Config.GUNS[1].dmg;
   assert.ok(
     lv1Stalkers[0].maxHp > baseGunDmg * 3,
@@ -61,39 +75,74 @@ test('Account Level Scaling (Lv.1-30) & Non-Pushover Survivability', () => {
   );
 });
 
-test('Stalker Ambush: Reacts to Sound Ripples, Sprints Fast, and Triggers Perfect Dodge', () => {
+test('Asymmetric Senses: Stalker is DEAF (Sight-Only LOS Cone), Brute is BLIND (Sound-Only Ripples), & Anti-Swarm Cap <= 2', () => {
   const engine = createTestEngine(5);
   const player = engine.getPlayerSurvivor()!;
   engine.phase = 'DAY';
   engine.phaseTimer = 25;
   engine.zombies = [];
   engine.raidZombies.clear();
-
-  // Place player in North Forest outside aggro sight but emit a gunfire Sound Ripple nearby
-  player.x = 580;
-  player.y = -210;
   engine.spawnWoodsWave();
-  const stalker = engine.zombies[0];
-  stalker.x = 760;
+
+  const stalker = engine.zombies.find((z) => z.archetype === 'stalker')!;
+  const brute = engine.zombies.find((z) => z.archetype === 'brute')!;
+  assert.ok(stalker && brute, 'Forest wave must spawn both Stalker and Brute');
+
+  // Isolate Stalker and Brute in North Forest open clearing
+  engine.zombies = [stalker, brute];
+  stalker.x = 560;
   stalker.y = -210;
-  stalker.homeX = 760;
+  stalker.homeX = 560;
   stalker.homeY = -210;
-  stalker.hp = stalker.maxHp;
+  stalker.aimAngle = 0; // Facing East (+X)
+  stalker.facing = 1;
+  stalker.ambushActive = false;
+  stalker.aggroNoiseT = 0;
 
-  // Move player away so direct sight isn't active yet, then emit Sound Ripple at stalker's western flank
-  player.x = 180;
+  brute.x = 180;
+  brute.y = -210;
+  brute.homeX = 180;
+  brute.homeY = -210;
+  brute.aimAngle = 0; // Facing East (+X)
+  brute.facing = 1;
+  brute.aggroNoiseT = 0;
+
+  // 1. STALKER = DEAF: Emit loud Sound Ripple right behind Stalker -> Stalker MUST completely ignore it!
+  player.roomId = null;
+  player.x = 460; // 100px West (behind East-facing Stalker, outside bodyBump)
   player.y = -210;
-  engine.emitNoiseRipple(620, -210, 260, '#fde047', player.id);
+  engine.emitNoiseRipple(480, -210, 300, '#fde047', player.id);
 
-  const startX = stalker.x;
-  for (let i = 0; i < 20; i++) {
+  const stalkerStartX = stalker.x;
+  for (let i = 0; i < 12; i++) {
     engine.update(0.05);
   }
-  assert.ok(stalker.x < startX - 50, `Stalker must sprint toward Sound Ripple (startX=${startX}, nowX=${stalker.x})`);
-  assert.equal(stalker.ambushActive, true, 'Stalker pursuing Sound Ripple must enter ambush sprint state');
+  assert.equal(stalker.ambushActive, false, 'DEAF Stalker must NOT aggro from Sound Ripples behind it');
+  assert.equal(stalker.aggroNoiseT ?? 0, 0, 'DEAF Stalker must never accumulate sound-ripple aggro');
+  assert.ok(
+    Math.abs(stalker.x - stalkerStartX) < 10,
+    `DEAF Stalker must not sprint toward Sound Ripples (start=${stalkerStartX}, now=${stalker.x})`,
+  );
 
-  // Now test close-quarters Stalker windup + Player Dodge -> Perfect Dodge
-  stalker.x = player.x + 28;
+  // 2. STALKER = SIGHT-ONLY: Step into Stalker's forward directional vision cone -> sprints & triggers Perfect Dodge!
+  engine.noiseRipples = [];
+  stalker.x = 420;
+  stalker.y = -210;
+  stalker.homeX = 420;
+  stalker.homeY = -210;
+  stalker.aimAngle = 0; // Facing East
+  stalker.facing = 1;
+  player.x = 530; // 110px directly ahead in East vision cone!
+  player.y = -210;
+
+  for (let i = 0; i < 8; i++) {
+    engine.update(0.05);
+  }
+  assert.equal(stalker.ambushActive, true, 'Sight-Only Stalker must aggro when survivor enters directional vision cone');
+  assert.ok(stalker.x > 440, `Sight-Only Stalker must sprint toward visible survivor (nowX=${stalker.x})`);
+
+  // Close-quarters Stalker windup + Player Dodge -> Perfect Dodge
+  stalker.x = player.x - 28;
   stalker.y = player.y;
   stalker.atkCd = 0;
   stalker.atkPhase = 'idle';
@@ -102,7 +151,6 @@ test('Stalker Ambush: Reacts to Sound Ripples, Sprints Fast, and Triggers Perfec
   player.dodgeIframeT = 0;
   const startHp = player.hp;
 
-  // Tick 4x (0.20s) so Stalker enters 0.30s windup, then player dodges right through the imminent strike
   engine.update(0.05);
   assert.equal(stalker.atkPhase, 'windup', 'Close Stalker must enter fast telegraph windup');
   engine.update(0.05);
@@ -116,8 +164,66 @@ test('Stalker Ambush: Reacts to Sound Ripples, Sprints Fast, and Triggers Perfec
   for (let i = 0; i < 10; i++) {
     engine.update(0.05);
   }
-
   assert.equal(player.hp, startHp, 'Player dodging a Stalker ambush strike must take 0 damage');
+
+  // 3. BRUTE = BLIND: Stand directly in front of Brute with unobstructed LOS and ZERO noise -> Brute ignores Player!
+  engine.noiseRipples = [];
+  brute.x = 200;
+  brute.y = -210;
+  brute.homeX = 200;
+  brute.homeY = -210;
+  brute.aimAngle = 0;
+  brute.aggroNoiseT = 0;
+  brute.atkPhase = 'idle';
+  player.x = 270; // Only 70px directly in front of Brute in plain sight!
+  player.y = -210;
+
+  const bruteIdleStartX = brute.x;
+  for (let i = 0; i < 16; i++) {
+    engine.update(0.05);
+  }
+  assert.equal(brute.aggroNoiseT ?? 0, 0, 'BLIND Brute must NOT aggro from direct line-of-sight alone');
+  assert.ok(
+    Math.abs(brute.x - bruteIdleStartX) < 5,
+    `BLIND Brute must ignore silent survivor in plain sight (startX=${bruteIdleStartX}, nowX=${brute.x})`,
+  );
+
+  // 4. BRUTE = SOUND-ONLY: Emit Sound Ripple (gunfire/crate/decoy) -> Brute slowly lumbers toward the sound!
+  player.x = 110; // Move away so sound draws Brute eastward
+  engine.emitNoiseRipple(360, -210, 280, '#38bdf8', player.id);
+  for (let i = 0; i < 20; i++) {
+    engine.update(0.05);
+  }
+  assert.ok((brute.aggroNoiseT ?? 0) > 0, 'BLIND Brute must react to nearby Sound Ripples');
+  assert.ok(
+    brute.x > bruteIdleStartX + 25,
+    `BLIND Brute must lumber toward Sound Ripple (startX=${bruteIdleStartX}, nowX=${brute.x})`,
+  );
+
+  // 5. Anti-Swarm Cap: 4 zombies placed near Player -> at most WOODS_MAX_SIMULTANEOUS_AGGRO (2) aggro at once!
+  engine.zombies = [];
+  engine.noiseRipples = [];
+  engine.spawnWoodsWave();
+  const fourStalkers = engine.zombies.filter((z) => z.archetype === 'stalker').slice(0, 4);
+  player.x = 360;
+  player.y = -220;
+  for (let k = 0; k < fourStalkers.length; k++) {
+    const s = fourStalkers[k];
+    s.x = 260 + k * 25;
+    s.y = -220;
+    s.homeX = s.x;
+    s.homeY = s.y;
+    s.aimAngle = 0; // Facing Player
+    s.ambushActive = false;
+    s.aggroNoiseT = 0;
+  }
+  engine.zombies = fourStalkers;
+  engine.update(0.05);
+  const engagedCount = fourStalkers.filter((z) => z.ambushActive).length;
+  assert.ok(
+    engagedCount <= Config.WOODS_MAX_SIMULTANEOUS_AGGRO,
+    `Anti-swarm cap must limit simultaneous nearby aggro to <=${Config.WOODS_MAX_SIMULTANEOUS_AGGRO} (got ${engagedCount})`,
+  );
 });
 
 test('Brute Mechanics: Turret Damage Soak vs Gunfire Armor-Crack Bonus and Perfect Brace Counter', () => {
