@@ -45,6 +45,7 @@ import type { MonsterRaceAbilityId, MonsterRaceId } from '../monster/monsterRace
 import type { MonsterSkillId } from '../monster/monsterSkills';
 import {
   FOREST_GATES,
+  type ForestWing,
   computeSawtoothNightIntensity,
   getForestWing,
   getForestZoneFromPos,
@@ -123,9 +124,18 @@ export const AI_MONSTER_BLOODLINES: readonly MonsterRaceId[] = [
   'doppelganger',
 ] as const;
 
-export function selectAiMonsterBloodline(rng: () => number = Math.random): MonsterRaceId {
-  const idx = Math.floor(Math.max(0, Math.min(0.999999, rng())) * AI_MONSTER_BLOODLINES.length);
-  return AI_MONSTER_BLOODLINES[idx] ?? 'blood_lycan';
+export function selectAiMonsterBloodline(
+  rng: () => number = Math.random,
+  accountLevel = 30,
+): MonsterRaceId {
+  const pool: readonly MonsterRaceId[] =
+    accountLevel < 20
+      ? ['blood_lycan']
+      : accountLevel < 30
+        ? ['blood_lycan', 'blood_weaver']
+        : AI_MONSTER_BLOODLINES;
+  const idx = Math.floor(Math.max(0, Math.min(0.999999, rng())) * pool.length);
+  return pool[idx] ?? 'blood_lycan';
 }
 
 export const DOOR_HITBOX_SAFETY_MARGIN = 15;
@@ -461,6 +471,12 @@ export class GameEngine implements WorldView {
   forceHudSync = false;
   private prevDoorBraceWindow = false;
   readonly raidZombies = new Map<number, RaidZombieMeta>();
+  private readonly bedAwakeIds = new Set<string>();
+  private readonly stepRippleT = new Map<string, number>();
+  private readonly zombieChasePaths = new Map<
+    number,
+    { path: Array<{ x: number; y: number }>; idx: number; tx: number; ty: number; cd: number }
+  >();
   private crateTargetedProjectiles = new WeakSet<Projectile>();
   private pvpTargetedProjectiles = new WeakSet<Projectile>();
   private doorGrateProjectiles = new WeakSet<Projectile>();
@@ -513,6 +529,32 @@ export class GameEngine implements WorldView {
   matchAccountLevel = 1;
   monsterScaling: AccountMonsterScaling = computeAccountLevelMonsterScaling(1);
   zombieScaling: AccountZombieScaling = computeAccountLevelZombieScaling(1);
+
+  isWestWingUnlocked(): boolean {
+    return this.matchAccountLevel >= 6;
+  }
+
+  isEastWingUnlocked(): boolean {
+    return this.matchAccountLevel >= 10;
+  }
+
+  isHellZoneUnlocked(): boolean {
+    return this.matchAccountLevel >= 10;
+  }
+
+  isBlackMarketUnlocked(): boolean {
+    return this.matchAccountLevel >= 6;
+  }
+
+  isForestWingUnlocked(wing: ForestWing | null): boolean {
+    if (wing === 'west') return this.isWestWingUnlocked();
+    if (wing === 'east') return this.isEastWingUnlocked();
+    return wing === 'north';
+  }
+
+  private getUnlockedForestGates() {
+    return FOREST_GATES.filter((g) => this.isForestWingUnlocked(g.id));
+  }
   floats: FloatingText[] = [];
   shockwaves: Shockwave[] = [];
   slashArcs: SlashArc[] = [];
@@ -838,6 +880,7 @@ export class GameEngine implements WorldView {
 
     this.rooms = this.createRooms();
     this.woodsTrees = this.createWoodsTrees();
+    this.nav.setAccountLevel(this.matchAccountLevel);
     this.nav.setWoodsTrees(this.woodsTrees);
     this.forestShrines = this.createForestShrines();
     this.noiseRipples = [];
@@ -856,6 +899,9 @@ export class GameEngine implements WorldView {
     this.forceHudSync = false;
     this.prevDoorBraceWindow = false;
     this.raidZombies.clear();
+    this.bedAwakeIds.clear();
+    this.stepRippleT.clear();
+    this.zombieChasePaths.clear();
     this.supplyDrop = null;
     this.ruinLoot = [];
     this.mimicCrates = [];
@@ -1092,7 +1138,11 @@ export class GameEngine implements WorldView {
       { x: 1045, y: 355, kind: 'free_door', value: 105 },
     ];
 
-    this.lootCrates = crateSpots.map((sp, idx) => ({
+    const unlockedSpots = crateSpots.filter((sp) =>
+      this.isForestWingUnlocked(getForestWing(sp.x, sp.y)),
+    );
+
+    this.lootCrates = unlockedSpots.map((sp, idx) => ({
       id: this.nextWoodsEntityId++,
       x: sp.x,
       y: sp.y,
@@ -1103,10 +1153,12 @@ export class GameEngine implements WorldView {
       pulseSeed: idx * 1.37,
     }));
 
-    // Spawn 3–4 glowing Cursed Emeralds across North, West, and East deep forest clearings
-    this.woodsEmeralds = spawnCursedEmeralds(() => this.nextWoodsEntityId++);
+    // Spawn glowing Cursed Emeralds ONLY across unlocked forest wings
+    this.woodsEmeralds = spawnCursedEmeralds(() => this.nextWoodsEntityId++).filter((em) =>
+      this.isForestWingUnlocked(getForestWing(em.x, em.y)),
+    );
 
-    // Spawn Breakable Wooden & Silver Crates across all 3 wings & distance zones
+    // Spawn Breakable Wooden & Silver Crates across unlocked wings & distance zones
     this.spawnForestCrates();
 
     // Keep surviving zombies & prune dead entries cleanly
@@ -1143,6 +1195,7 @@ export class GameEngine implements WorldView {
       i++
     ) {
       const { x: gx, y: gy, archetype } = guardSpots[i];
+      if (!this.isForestWingUnlocked(getForestWing(gx, gy))) continue;
       const occupied = this.zombies.some((z) => Math.hypot(z.x - gx, z.y - gy) < 60);
       if (occupied) continue;
       this.zombies.push(
@@ -1301,7 +1354,8 @@ export class GameEngine implements WorldView {
     seedIdx: number,
     dayNumber: number,
   ): WoodlandZombie {
-    const gate = FOREST_GATES[gateIdx % FOREST_GATES.length];
+    const unlockedGates = this.getUnlockedForestGates();
+    const gate = unlockedGates[gateIdx % unlockedGates.length] ?? FOREST_GATES[0];
     const lateral = ((Math.floor(seedIdx / 3) % 3) - 1) * 44 + (Math.random() - 0.5) * 14;
     const setback = 68 + Math.floor(seedIdx / 3) * 34 + Math.random() * 18;
     let sx = gate.outsideX;
@@ -1462,6 +1516,7 @@ export class GameEngine implements WorldView {
     minCrateGap: number,
   ): boolean {
     if (!isPointInForest(x, y)) return false;
+    if (!this.isForestWingUnlocked(getForestWing(x, y))) return false;
     if (
       x < Config.WOODS_MIN_X + 36 ||
       x > Config.WOODS_MAX_X - 36 ||
@@ -1538,17 +1593,43 @@ export class GameEngine implements WorldView {
 
   private spawnForestCrates(): void {
     const crates: ForestCrate[] = [];
+    const silverUnlocked = this.matchAccountLevel >= 10;
 
-    // 3 Forest Wings: [minX, maxX, minY, maxY, silverCount, woodenCount]
-    // West Wing (Bramble Hollow) has extra crate density for greedy ambush runs
+    // Unlocked Forest Wings: [minX, maxX, minY, maxY, silverCount, woodenCount]
+    // West Wing (Bramble Hollow) unlocks at Lv.6; East Wing (Sunken Glade) & Silver Crates unlock at Lv.10.
+    const northMinX = this.isWestWingUnlocked() ? Config.WOODS_MIN_X + 60 : 36;
+    const northMaxX = this.isEastWingUnlocked() ? Config.WOODS_MAX_X - 60 : Config.WORLD_W - 36;
     const wingSpecs: Array<[number, number, number, number, number, number]> = [
-      // North Wing (Whispering Canopy)
-      [Config.WOODS_MIN_X + 60, Config.WOODS_MAX_X - 60, Config.WOODS_MIN_Y + 42, -44, 3, 5],
-      // West Wing (Bramble Hollow — tighter lanes, richer stash density)
-      [Config.WOODS_MIN_X + 44, -44, 36, Config.WOODS_FLANK_MAX_Y - 44, 4, 6],
-      // East Wing (Sunken Glade — open kiting meadows)
-      [Config.WORLD_W + 44, Config.WOODS_MAX_X - 44, 36, Config.WOODS_FLANK_MAX_Y - 44, 2, 5],
+      // North Wing (Whispering Canopy — always open)
+      [
+        northMinX,
+        northMaxX,
+        Config.WOODS_MIN_Y + 42,
+        -44,
+        silverUnlocked ? 3 : 0,
+        5,
+      ],
     ];
+    if (this.isWestWingUnlocked()) {
+      wingSpecs.push([
+        Config.WOODS_MIN_X + 44,
+        -44,
+        36,
+        Config.WOODS_FLANK_MAX_Y - 44,
+        silverUnlocked ? 4 : 0,
+        6,
+      ]);
+    }
+    if (this.isEastWingUnlocked()) {
+      wingSpecs.push([
+        Config.WORLD_W + 44,
+        Config.WOODS_MAX_X - 44,
+        36,
+        Config.WOODS_FLANK_MAX_Y - 44,
+        silverUnlocked ? 2 : 0,
+        5,
+      ]);
+    }
 
     for (const [minX, maxX, minY, maxY, silverCount, woodenCount] of wingSpecs) {
       for (let i = 0; i < silverCount; i++) {
@@ -1807,6 +1888,7 @@ export class GameEngine implements WorldView {
 
     const profile = accountStorageService.getProfile();
     this.matchAccountLevel = Math.max(1, Math.min(30, Math.round(profile.level || 1)));
+    this.nav.setAccountLevel(this.matchAccountLevel);
     this.monsterScaling = computeAccountLevelMonsterScaling(this.matchAccountLevel);
     this.zombieScaling = computeAccountLevelZombieScaling(this.matchAccountLevel);
     this.activeSurvivorPerk = profile.equippedSurvivorPerk;
@@ -2017,7 +2099,7 @@ export class GameEngine implements WorldView {
     this.spawnUnclaimedRoomProps();
     this.hellZone.reset(this.monster?.dmg);
     this.monsterSkillEngine.resetForMatch();
-    const aiBloodline = selectAiMonsterBloodline();
+    const aiBloodline = selectAiMonsterBloodline(Math.random, this.matchAccountLevel);
     this.monsterRaceEngine.resetForMatch(aiBloodline);
     this.audio.setPaused(false);
     this.audio.setPhaseAtmosphere(this.phase, true);
@@ -2174,7 +2256,7 @@ export class GameEngine implements WorldView {
    * toward an alive rival's room. Returns true if launched, false if unavailable/on cooldown/insufficient cash.
    */
   launchBloodBait(targetRoomId: number, actorId?: string): boolean {
-    if (this.mode !== 'PLAYING') return false;
+    if (this.mode !== 'PLAYING' || !this.isBlackMarketUnlocked()) return false;
     const survivor = actorId
       ? this.survivors.find((s) => s.id === actorId && s.alive) ?? null
       : this.getPlayerSurvivor();
@@ -2266,6 +2348,17 @@ export class GameEngine implements WorldView {
       return { claimedRoom: false, drawerTarget: { type: 'bed' } };
     }
     if (Math.hypot(wx - r.blackMarketPos.x, wy - r.blackMarketPos.y) <= 32) {
+      if (!this.isBlackMarketUnlocked()) {
+        this.audio.play('click');
+        this.spawnFloat(
+          r.blackMarketPos.x,
+          r.blackMarketPos.y - 24,
+          '🔒 Unlocks at Account Lv.6',
+          '#fbbf24',
+        );
+        this.onEventFeed?.('Black Market unlocks at Account Lv.6', 'warn');
+        return { claimedRoom: false, drawerTarget: null };
+      }
       return { claimedRoom: false, drawerTarget: { type: 'blackMarket' } };
     }
     let bestSlotIdx = -1;
@@ -2321,13 +2414,21 @@ export class GameEngine implements WorldView {
           1,
           Math.round(nd.hp * this.getPlayerContractModifiers().doorHpMult),
         );
+        const emeraldCost = nd.emeraldCost ?? 0;
+        const hasCash = s.cash >= nd.cost;
+        const hasEmeralds = s.emeralds >= emeraldCost;
         items.push({
           id: 'upgrade-door',
-          title: 'Upgrade Door',
-          subtitle: `HP: ${scaledDoorHp}`,
-          costLabel: `$${nd.cost}`,
-          enabled: s.cash >= nd.cost,
+          title: emeraldCost > 0 && !hasEmeralds ? 'Need Emeralds' : 'Upgrade Door',
+          subtitle:
+            emeraldCost > 0 && !hasEmeralds
+              ? `HP: ${scaledDoorHp} • Requires ${emeraldCost} 💎 (You have ${s.emeralds})`
+              : `HP: ${scaledDoorHp}`,
+          costLabel: emeraldCost > 0 ? `$${nd.cost} + ${emeraldCost}💎` : `$${nd.cost}`,
+          enabled: hasCash && hasEmeralds,
+          allowInsufficientTap: emeraldCost > 0 && !hasEmeralds,
           command: { type: 'buyOrUpgrade', target: 'door' },
+          tone: emeraldCost > 0 ? 'emerald' : 'default',
         });
       }
       if (!r.doorBroken && r.doorHp < r.doorMaxHp) {
@@ -2353,11 +2454,28 @@ export class GameEngine implements WorldView {
       }
       return {
         title: `${Config.DOORS[r.doorLv].name} (${Math.ceil(r.doorHp)}/${r.doorMaxHp})`,
+        badge: nd && (nd.emeraldCost ?? 0) > 0 ? `💎 ${s.emeralds} EMERALDS` : undefined,
         items,
       };
     }
 
     if (target.type === 'blackMarket') {
+      if (!this.isBlackMarketUnlocked()) {
+        return {
+          title: 'Black Market (Locked)',
+          badge: '🔒 LV.6',
+          items: [
+            {
+              id: 'bm-locked',
+              title: 'Unlocks at Account Lv.6',
+              subtitle: 'Reach Account Lv.6 to repair and trade on the Black Market',
+              costLabel: '🔒 LV.6',
+              enabled: false,
+              command: null,
+            },
+          ],
+        };
+      }
       return getBlackMarketDrawerViewModel(
         r,
         s,
@@ -2477,14 +2595,22 @@ export class GameEngine implements WorldView {
       else if (b.kind === 'overclock' && 'boost' in nextCfg)
         sub = `+${Math.round(nextCfg.boost * 100)}% adjacent boost`;
 
+      const emeraldCost = nextCfg.emeraldCost ?? 0;
+      const hasCash = s.cash >= nextCfg.cost;
+      const hasEmeralds = s.emeralds >= emeraldCost;
       items.push({
         id: 'upgrade-slot',
-        title: `Upgrade Lv.${b.lv + 2}`,
-        subtitle: sub,
-        costLabel: `$${nextCfg.cost}`,
-        enabled: s.cash >= nextCfg.cost,
+        title: emeraldCost > 0 && !hasEmeralds ? 'Need Emeralds' : `Upgrade Lv.${b.lv + 2}`,
+        subtitle:
+          emeraldCost > 0 && !hasEmeralds
+            ? `${sub} • Requires ${emeraldCost} 💎 (You have ${s.emeralds})`
+            : sub,
+        costLabel: emeraldCost > 0 ? `$${nextCfg.cost} + ${emeraldCost}💎` : `$${nextCfg.cost}`,
+        enabled: hasCash && hasEmeralds,
+        allowInsufficientTap: emeraldCost > 0 && !hasEmeralds,
         command: { type: 'buyOrUpgrade', target: 'upgradeSlot', slotIdx: target.idx },
-        icon: 'upgrade',
+        icon: emeraldCost > 0 ? 'emerald' : 'upgrade',
+        tone: emeraldCost > 0 ? 'emerald' : 'default',
       });
     } else {
       items.push({
@@ -2509,9 +2635,17 @@ export class GameEngine implements WorldView {
       tone: 'sell',
     });
 
+    const needsEmerald = Boolean(nextCfg && (nextCfg.emeraldCost ?? 0) > 0);
     return {
       title: `${currentCfg.name} (Lv.${b.lv + 1})`,
-      badge: boostPct > 0 ? `⚡ +${boostPct}% BOOST` : undefined,
+      badge:
+        boostPct > 0
+          ? needsEmerald
+            ? `⚡ +${boostPct}% • 💎 ${s.emeralds}`
+            : `⚡ +${boostPct}% BOOST`
+          : needsEmerald
+            ? `💎 ${s.emeralds} EMERALDS`
+            : undefined,
       layout: 'actions',
       items,
     };
@@ -2689,6 +2823,7 @@ export class GameEngine implements WorldView {
             perfectBuffT: Math.max(0, Number((pSurv.perfectBuffT ?? 0).toFixed(2))),
             incomingThreat: survivorIncomingThreat,
             autoFire: this.playerAutoFire,
+            isSleeping: pSurv.isSleeping,
             doorBraceWindow: Boolean(room && this.isDoorBraceWindowActive(room)),
           }
         : null,
@@ -2771,6 +2906,20 @@ export class GameEngine implements WorldView {
 
   private survivorCmd(s: Survivor, cmd: GameCommand): void {
     const r = s.roomId !== null ? this.rooms[s.roomId] : null;
+    const isBlackMarketCmd =
+      cmd.type === 'repairBlackMarket' ||
+      cmd.type === 'blackMarketTrade' ||
+      cmd.type === 'throwBloodBait' ||
+      cmd.type === 'mutateStructure' ||
+      cmd.type === 'sabotagePowerCut' ||
+      cmd.type === 'sabotageMimicCrate';
+    if (isBlackMarketCmd && !this.isBlackMarketUnlocked()) {
+      if (s.isPlayer) {
+        this.spawnFloat(s.x, s.y - 24, '🔒 Unlocks at Account Lv.6', '#fbbf24');
+        this.onEventFeed?.('Black Market unlocks at Account Lv.6', 'warn');
+      }
+      return;
+    }
     const orbsBefore = this.bloodBaitOrbs.length;
     if (executeBlackMarketCommand(cmd, s, r, this.getBlackMarketHooks())) {
       if (
@@ -2785,6 +2934,14 @@ export class GameEngine implements WorldView {
     switch (cmd.type) {
       case 'moveVec': {
         if (s.stunT > 0) return;
+        if (s.isPlayer && s.isSleeping) {
+          s.vx = 0;
+          s.vy = 0;
+          s.moveVelX = 0;
+          s.moveVelY = 0;
+          s.path = [];
+          return;
+        }
         s.vx = cmd.dx;
         s.vy = cmd.dy;
         if (Math.hypot(cmd.dx, cmd.dy) > 0.1) {
@@ -2800,8 +2957,38 @@ export class GameEngine implements WorldView {
         }
         break;
       }
+      case 'wakeUp': {
+        if (!s.alive || s.stunT > 0 || !s.isSleeping) return;
+        s.isSleeping = false;
+        s.vx = 0;
+        s.vy = 0;
+        s.moveVelX = 0;
+        s.moveVelY = 0;
+        s.path = [];
+        s.claimRoomId = null;
+        this.bedAwakeIds.add(s.id);
+        if (r) {
+          const standX = r.x + r.w * 0.5;
+          const standY = r.y + r.h * 0.5;
+          const dx = standX - s.x;
+          const dy = standY - s.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 1) {
+            const stepOut = Math.min(28, dist);
+            this.nav.moveWithCollision(s, (dx / dist) * stepOut, (dy / dist) * stepOut, this.rooms, false);
+          }
+        }
+        if (s.isPlayer) {
+          this.audio.play('click');
+          this.spawnFloat(s.x, s.y - 30, 'LEFT BED', '#fbbf24');
+          this.onEventFeed?.('LEFT BED — INCOME REDUCED', 'warn');
+          this.forceHudSync = true;
+        }
+        break;
+      }
       case 'walkToRoom': {
         if (s.stunT > 0) return;
+        if (s.isPlayer && s.isSleeping) return;
         const tr = this.rooms[cmd.roomId];
         if (!tr) return;
         s.isSleeping = false;
@@ -2838,7 +3025,20 @@ export class GameEngine implements WorldView {
         } else if (cmd.target === 'door' && r) {
           const nd = Config.DOORS[r.doorLv + 1];
           if (nd && !r.doorBroken && s.cash >= nd.cost) {
+            const emeraldCost = nd.emeraldCost ?? 0;
+            if (s.emeralds < emeraldCost) {
+              if (s.isPlayer) {
+                this.audio.play('click');
+                this.spawnFloat(r.door.x, r.door.y - 24, 'Need Emeralds', '#fbbf24');
+                this.onEventFeed?.(
+                  `Need ${emeraldCost} Emerald${emeraldCost > 1 ? 's' : ''} for ${nd.name}`,
+                  'warn',
+                );
+              }
+              return;
+            }
             s.cash -= nd.cost;
+            s.emeralds -= emeraldCost;
             r.doorLv++;
             const mult = s.isPlayer ? this.getPlayerContractModifiers().doorHpMult : 1;
             const scaledHp = Math.max(1, Math.round(nd.hp * mult));
@@ -2903,7 +3103,20 @@ export class GameEngine implements WorldView {
             const tb = getBuildingTable(sl.building.kind);
             const nx = tb[sl.building.lv + 1];
             if (nx && s.cash >= nx.cost) {
+              const emeraldCost = nx.emeraldCost ?? 0;
+              if (s.emeralds < emeraldCost) {
+                if (s.isPlayer) {
+                  this.audio.play('click');
+                  this.spawnFloat(sl.x, sl.y - 18, 'Need Emeralds', '#fbbf24');
+                  this.onEventFeed?.(
+                    `Need ${emeraldCost} Emerald${emeraldCost > 1 ? 's' : ''} for ${nx.name}`,
+                    'warn',
+                  );
+                }
+                return;
+              }
               s.cash -= nx.cost;
+              s.emeralds -= emeraldCost;
               sl.building.lv++;
               sl.building.buildAnim = 0.85;
               if (s.isPlayer) this.audio.play('build');
@@ -2914,7 +3127,20 @@ export class GameEngine implements WorldView {
         } else if (cmd.target === 'gun') {
           const ng = Config.GUNS[s.gunLv + 1];
           if (ng && s.cash >= ng.cost) {
+            const emeraldCost = ng.emeraldCost ?? 0;
+            if (s.emeralds < emeraldCost) {
+              if (s.isPlayer) {
+                this.audio.play('click');
+                this.spawnFloat(s.x, s.y - 24, 'Need Emeralds', '#fbbf24');
+                this.onEventFeed?.(
+                  `Need ${emeraldCost} Emerald${emeraldCost > 1 ? 's' : ''} for Shotgun Lv.${s.gunLv + 1}`,
+                  'warn',
+                );
+              }
+              return;
+            }
             s.cash -= ng.cost;
+            s.emeralds -= emeraldCost;
             s.gunLv++;
             if (s.isPlayer) this.audio.play('build');
             this.spawnFloat(s.x, s.y - 24, `SHOTGUN LV.${s.gunLv}`, '#fbbf24');
@@ -2966,6 +3192,7 @@ export class GameEngine implements WorldView {
       }
       case 'toggleHunt':
         if (s.stunT > 0) return;
+        if (s.isPlayer && s.isSleeping) return;
         if (!r) return;
         // One-tap Return Home shortcut when currently out in any wing of the Cursed Forest
         if (isPointInForest(s.x, s.y) && !s.isHunting) {
@@ -3063,6 +3290,7 @@ export class GameEngine implements WorldView {
         break;
       }
       case 'dodge': {
+        if (s.isPlayer && s.isSleeping) return;
         if (!this.triggerSurvivorDodge(s)) {
           // 120ms responsive input buffer so early taps right before cooldown finishes still fire crisply
           s.dodgeBufferT = DODGE_INPUT_BUFFER_SEC;
@@ -4573,18 +4801,34 @@ export class GameEngine implements WorldView {
           col: '#f43f5e',
           a: 0.92,
         });
+        let stunnedCount = 0;
+        let blockedAnyRoom = false;
         for (const rm of this.rooms) {
+          const braced = Boolean(rm.doorBraceArmed || (rm.doorBraceFlash ?? 0) > 0);
+          let roomBlocked = false;
           for (const sl of rm.slots) {
             if (
               sl.building &&
               (sl.building.kind === 'turret' || sl.building.kind === 'frost') &&
               Math.hypot(sl.x - m.x, sl.y - m.y) <= Config.SKILLS.roar.r
             ) {
-              sl.building.stun = Config.SKILLS.roar.stun;
+              if (braced) {
+                roomBlocked = true;
+              } else {
+                sl.building.stun = Config.SKILLS.roar.stun;
+                stunnedCount++;
+              }
             }
           }
+          if (roomBlocked) {
+            blockedAnyRoom = true;
+            this.spawnParticles(rm.door.x, rm.door.y - 8, '#38bdf8', 10, 95);
+            this.spawnFloat(rm.door.x, rm.door.y - 26, 'BRACED! STUN BLOCKED', '#38bdf8');
+          }
         }
-        this.spawnFloat(m.x, m.y - 34, 'ROAR! TURRETS STUNNED', '#fb7185');
+        if (stunnedCount > 0 || !blockedAnyRoom) {
+          this.spawnFloat(m.x, m.y - 34, 'ROAR! TURRETS STUNNED', '#fb7185');
+        }
       } else if (cmd.skill === 'frenzy' && m.skills.frenzy.cd <= 0) {
         m.skills.frenzy.cd = Config.SKILLS.frenzy.cd;
         m.skills.frenzy.act = Config.SKILLS.frenzy.dur;
@@ -4847,6 +5091,28 @@ export class GameEngine implements WorldView {
   }
 
   /**
+   * Strict front-of-door alignment check for Monster & Raid Zombie door attacks:
+   * - Strictly on the exterior corridor side of that room's door
+   * - Vertically aligned within the door opening (±20px by default)
+   * - Close to the exterior door-attack position (rm.door.outX)
+   */
+  isAlignedInFrontOfDoor(
+    rm: Room,
+    x: number,
+    y: number,
+    radius: number,
+    yTol = 20,
+    xReachExtra = 16,
+  ): boolean {
+    const exteriorSide =
+      rm.side === 'left' ? x >= rm.door.x + 12 : x <= rm.door.x - 12;
+    if (!exteriorSide) return false;
+    if (Math.abs(y - rm.door.y) > yTol) return false;
+    if (Math.abs(x - rm.door.outX) > radius + xReachExtra) return false;
+    return true;
+  }
+
+  /**
    * Forgiving tap/upgrade hitbox for any room's 2-tile door (+15px margin on all sides).
    */
   isPointInDoorInteractBox(rm: Room, wx: number, wy: number): boolean {
@@ -4857,6 +5123,7 @@ export class GameEngine implements WorldView {
 
   private triggerSurvivorDodge(s: Survivor): boolean {
     if (!s.alive || s.stunT > 0 || (s.dodgeCd ?? 0) > 0 || (s.dodgeT ?? 0) > 0) return false;
+    if (s.isPlayer && s.isSleeping) return false;
     s.dodgeBufferT = 0;
 
     // Determine snappy dodge vector (movement input > away from nearest attacker > aimAngle)
@@ -4912,6 +5179,9 @@ export class GameEngine implements WorldView {
 
     if (s.isPlayer) {
       this.audio.play('dodgeWhoosh', 0.9);
+      if (!this.isSafelyInLockedRoom(s)) {
+        this.emitNoiseRipple(s.x, s.y, 195, '#38bdf8', s.id);
+      }
     }
     this.spawnParticles(s.x, s.y - 4, '#38bdf8', 7, 110);
 
@@ -5204,7 +5474,7 @@ export class GameEngine implements WorldView {
           ? this.bloodBait.roomId
           : null;
       let bestDoorRm: Room | null = null;
-      let bestDoorDist = m.radius + 44 + DOOR_HITBOX_SAFETY_MARGIN;
+      let bestDoorDist = Number.POSITIVE_INFINITY;
       for (let ri = 0; ri < this.rooms.length; ri++) {
         const rm = this.rooms[ri];
         if (rm.doorBroken) continue;
@@ -5212,9 +5482,10 @@ export class GameEngine implements WorldView {
           continue;
         }
         if (baitDoorFilter !== null && rm.id !== baitDoorFilter) continue;
-        const dBox = this.distanceToDoorBox(rm, m.x, m.y);
-        if (dBox <= bestDoorDist) {
-          bestDoorDist = dBox;
+        if (!this.isAlignedInFrontOfDoor(rm, m.x, m.y, m.radius)) continue;
+        const dFront = Math.hypot(rm.door.outX - m.x, rm.door.outY - m.y);
+        if (dFront < bestDoorDist) {
+          bestDoorDist = dFront;
           bestDoorRm = rm;
         }
       }
@@ -5390,27 +5661,27 @@ export class GameEngine implements WorldView {
       return;
     }
 
-    // 2. Resolve Door Cleave (NIGHT only) — exact 2-tile Door AABB reach (+15px forgiving margin) across ALL 4 doors
+    // 2. Resolve Door Cleave (NIGHT only) — strictly requires exterior front-of-door alignment
     if (this.phase === 'NIGHT') {
-      const resolveReach = m.radius + 58 + DOOR_HITBOX_SAFETY_MARGIN;
       let targetRm: Room | null = null;
       if (m.atkTargetType === 'door' && typeof m.atkTargetId === 'number') {
         const cand = this.rooms[m.atkTargetId];
-        if (cand && !cand.doorBroken && this.distanceToDoorBox(cand, m.x, m.y) <= resolveReach) {
+        if (cand && !cand.doorBroken && this.isAlignedInFrontOfDoor(cand, m.x, m.y, m.radius, 24, 34)) {
           targetRm = cand;
         }
       }
       if (!targetRm) {
-        let bestDist = resolveReach;
+        let bestDist = Number.POSITIVE_INFINITY;
         for (let ri = 0; ri < this.rooms.length; ri++) {
           const rm = this.rooms[ri];
           if (rm.doorBroken) continue;
           if (rm.ownerId === null && rm.doorOpenAmt > 0.55 && !(rm.tempClosedT && rm.tempClosedT > 0)) {
             continue;
           }
-          const dBox = this.distanceToDoorBox(rm, m.x, m.y);
-          if (dBox <= bestDist) {
-            bestDist = dBox;
+          if (!this.isAlignedInFrontOfDoor(rm, m.x, m.y, m.radius, 20, 22)) continue;
+          const dFront = Math.hypot(rm.door.outX - m.x, rm.door.outY - m.y);
+          if (dFront < bestDist) {
+            bestDist = dFront;
             targetRm = rm;
           }
         }
@@ -6074,6 +6345,7 @@ export class GameEngine implements WorldView {
   }
 
   private updateAiSabotage(): void {
+    if (!this.isBlackMarketUnlocked()) return;
     for (let si = 0; si < this.survivors.length; si++) {
       const s = this.survivors[si];
       if (s.isPlayer || !s.alive || s.roomId === null) continue;
@@ -6157,6 +6429,8 @@ export class GameEngine implements WorldView {
         }
       }
       if (s.stepAudioT > 0) s.stepAudioT -= dt;
+      const curStepRippleT = this.stepRippleT.get(s.id) ?? 0;
+      if (curStepRippleT > 0) this.stepRippleT.set(s.id, Math.max(0, curStepRippleT - dt));
       if ((s.panicAlertT ?? 0) > 0) s.panicAlertT = Math.max(0, (s.panicAlertT ?? 0) - dt);
       if ((s.glanceT ?? 0) > 0) s.glanceT = Math.max(0, (s.glanceT ?? 0) - dt);
       if ((s.dodgeCd ?? 0) > 0) s.dodgeCd = Math.max(0, (s.dodgeCd ?? 0) - dt);
@@ -6198,7 +6472,14 @@ export class GameEngine implements WorldView {
         ? rawMoveSpeed
         : Math.min(rawMoveSpeed, SURVIVOR_BASE_SPEED) * glanceDip;
 
-      if ((s.dodgeT ?? 0) > 0) {
+      if (s.isPlayer && s.isSleeping) {
+        s.vx = 0;
+        s.vy = 0;
+        s.moveVelX = 0;
+        s.moveVelY = 0;
+        s.path = [];
+        s.dodgeBufferT = 0;
+      } else if ((s.dodgeT ?? 0) > 0) {
         s.dodgeT = Math.max(0, (s.dodgeT ?? 0) - dt);
         wantsMove = true;
         const dashStep = SURVIVOR_DODGE_SPEED * dt;
@@ -6406,9 +6687,29 @@ export class GameEngine implements WorldView {
           ? Math.hypot(s.x - this.rooms[s.roomId].bed.x, s.y - this.rooms[s.roomId].bed.y)
           : 999;
 
-      if (speedNow >= 2 || s.path.length > 0 || s.isHunting) {
+      if (this.bedAwakeIds.has(s.id) && distToBed >= 28) {
+        this.bedAwakeIds.delete(s.id);
+      }
+
+      if (s.isPlayer && s.isSleeping && s.roomId !== null) {
+        if (distToBed < 36) {
+          s.x += (this.rooms[s.roomId].bed.x - s.x) * Math.min(1, dt * 16);
+          s.y += (this.rooms[s.roomId].bed.y - s.y) * Math.min(1, dt * 16);
+        } else {
+          // External state adjustment (e.g., direct position move) moved player away from bed
+          s.isSleeping = false;
+          this.forceHudSync = true;
+        }
+      } else if (speedNow >= 2 || s.path.length > 0 || s.isHunting) {
+        if (s.isPlayer && s.isSleeping) this.forceHudSync = true;
         s.isSleeping = false;
-      } else if (s.roomId !== null && distToBed < 24 && speedNow < 2) {
+      } else if (
+        s.roomId !== null &&
+        distToBed < 24 &&
+        speedNow < 2 &&
+        !(s.isPlayer && this.bedAwakeIds.has(s.id))
+      ) {
+        if (s.isPlayer && !s.isSleeping) this.forceHudSync = true;
         s.isSleeping = true;
         s.x += (this.rooms[s.roomId].bed.x - s.x) * Math.min(1, dt * 16);
         s.y += (this.rooms[s.roomId].bed.y - s.y) * Math.min(1, dt * 16);
@@ -6418,7 +6719,7 @@ export class GameEngine implements WorldView {
         s.state = 'HURT';
       } else if (s.fireT > 0) {
         s.state = 'SHOOT';
-      } else if (s.isSleeping && speedNow < 2 && distToBed < 24) {
+      } else if (s.isSleeping && (s.isPlayer || (speedNow < 2 && distToBed < 24))) {
         s.state = 'SLEEP';
       } else if (speedNow >= 2 || s.path.length > 0) {
         s.state = 'WALK';
@@ -6431,6 +6732,15 @@ export class GameEngine implements WorldView {
         if (s.isPlayer && s.stepAudioT <= 0) {
           s.stepAudioT = 0.28;
           this.audio.play('step');
+        }
+        if (
+          s.isPlayer &&
+          !this.isSafelyInLockedRoom(s) &&
+          speedNow >= baseSpeed * 0.65 &&
+          (this.stepRippleT.get(s.id) ?? 0) <= 0
+        ) {
+          this.stepRippleT.set(s.id, 0.52);
+          this.emitNoiseRipple(s.x, s.y, 175, '#38bdf8', s.id);
         }
       } else if (s.isHunting && s.gunLv > 0) {
         s.state = 'AIM';
@@ -6806,12 +7116,15 @@ export class GameEngine implements WorldView {
     const survAggroCounts = new Array<number>(survCount).fill(0);
     const aggroCapR = Config.WOODS_AGGRO_CAP_RADIUS;
 
-    // Pre-pass: count already-engaged ambient forest zombies near each alive survivor
+    // Pre-pass: count already-engaged zombies (ambient + raid actively hunting exposed survivors)
     for (let i = 0; i < this.zombies.length; i++) {
       const z = this.zombies[i];
-      if (!z.alive || this.raidZombies.has(z.id)) continue;
+      if (!z.alive) continue;
+      const raidMeta = this.raidZombies.get(z.id);
       const engaged = Boolean(
-        z.ambushActive || (z.aggroNoiseT ?? 0) > 0 || (z.atkPhase && z.atkPhase !== 'idle'),
+        z.ambushActive ||
+          (z.aggroNoiseT ?? 0) > 0 ||
+          (z.atkPhase && z.atkPhase !== 'idle' && !raidMeta?.attackingDoor),
       );
       if (!engaged) continue;
       for (let si = 0; si < survCount; si++) {
@@ -6832,7 +7145,10 @@ export class GameEngine implements WorldView {
 
     for (let i = 0; i < this.zombies.length; i++) {
       const z = this.zombies[i];
-      if (!z.alive) continue;
+      if (!z.alive) {
+        this.zombieChasePaths.delete(z.id);
+        continue;
+      }
       if (z.hitT > 0) z.hitT = Math.max(0, z.hitT - dt);
       if (z.atkCd > 0) z.atkCd = Math.max(0, z.atkCd - dt);
       if ((z.slowT ?? 0) > 0) {
@@ -6858,7 +7174,7 @@ export class GameEngine implements WorldView {
 
       const raid = this.raidZombies.get(z.id);
       if (raid) {
-        this.updateRaidZombie(z, raid, dt);
+        this.updateRaidZombie(z, raid, dt, survAggroCounts, aggroCapR);
         continue;
       }
 
@@ -6905,8 +7221,8 @@ export class GameEngine implements WorldView {
 
       if (!isBrute) {
         // =====================================================================
-        // STALKER (Fast Woodland Zombie) = 100% DEAF, SIGHT-ONLY!
-        // Completely ignores ALL Sound Ripples (gunfire, crates, shrines, decoys).
+        // STALKER (Fast Zombie) = 100% DEAF, SIGHT-ONLY (Forest + Mansion Corridors)!
+        // Completely ignores ALL Sound Ripples (running, gunfire, crates, shrines, decoys).
         // Aggros ONLY when an exposed survivor enters its directional vision cone + LOS.
         // =====================================================================
         z.aggroNoiseT = 0;
@@ -6925,14 +7241,15 @@ export class GameEngine implements WorldView {
 
         for (let si = 0; si < survCount; si++) {
           const s = this.survivors[si];
-          if (!s.alive || this.inOwnRoom(s)) continue;
+          if (!s.alive || this.isSafelyInLockedRoom(s) || this.isSurvivorProtectedFromPoint(s, z.x, z.y)) {
+            continue;
+          }
           const dx = s.x - z.x;
           const dy = s.y - z.y;
           const d = Math.hypot(dx, dy);
           if (d > bestDist) continue;
-          if (!isPointInForest(s.x, s.y) && d > 115) continue;
 
-          // Anti-swarm cap: never allow >2 simultaneous ambient zombies to dogpile the same survivor
+          // Anti-swarm cap: never allow >2 simultaneous zombies to dogpile the same survivor
           if (!wasEngaged && survAggroCounts[si] >= Config.WOODS_MAX_SIMULTANEOUS_AGGRO) {
             continue;
           }
@@ -6942,7 +7259,7 @@ export class GameEngine implements WorldView {
           const angDiff = Math.abs(wrapZombieAngle(angToTarget - heading));
           if (angDiff > coneHalfAng && d > bodyBump) continue;
 
-          // Strict Line-of-Sight: trees and walls block Stalker vision!
+          // Strict Line-of-Sight: trees, walls, and closed doors block Stalker vision!
           if (!this.nav.hasLineOfSight(z.x, z.y, s.x, s.y, this.rooms)) continue;
 
           bestDist = d;
@@ -6974,9 +7291,7 @@ export class GameEngine implements WorldView {
               this.audio.play('clubWindup', 0.72);
             }
           } else if (d > 24) {
-            const step = stalkerSprintSpd * slowMult * dt;
-            this.nav.moveWithCollision(z, (dx / d) * step, (dy / d) * step, this.rooms, false);
-            keepOutsideMansion();
+            this.moveZombieTowardPoint(z, target.x, target.y, stalkerSprintSpd * slowMult, dt, true);
             z.walkPhase += dt * 11.2;
           }
         } else {
@@ -6986,13 +7301,18 @@ export class GameEngine implements WorldView {
           const hdy = z.homeY - z.y;
           const hd = Math.hypot(hdx, hdy);
           if (hd > 14) {
-            const step = z.speed * 0.54 * slowMult * dt;
-            this.nav.moveWithCollision(z, (hdx / hd) * step, (hdy / hd) * step, this.rooms, false);
-            keepOutsideMansion();
-            if (Math.abs(hdx) > 1) z.facing = hdx > 0 ? 1 : -1;
-            z.aimAngle = Math.atan2(hdy, hdx);
+            if (isPointInMansion(z.x, z.y)) {
+              this.moveZombieTowardPoint(z, z.homeX, z.homeY, z.speed * 0.54 * slowMult, dt, true);
+            } else {
+              const step = z.speed * 0.54 * slowMult * dt;
+              this.nav.moveWithCollision(z, (hdx / hd) * step, (hdy / hd) * step, this.rooms, false);
+              keepOutsideMansion();
+              if (Math.abs(hdx) > 1) z.facing = hdx > 0 ? 1 : -1;
+              z.aimAngle = Math.atan2(hdy, hdx);
+            }
             z.walkPhase += dt * 4.4;
           } else {
+            this.zombieChasePaths.delete(z.id);
             z.patrolSweepPhase = (z.patrolSweepPhase ?? 0) + dt * 0.85;
             const baseAng = z.homeX < 0 ? 0 : z.homeX > Config.WORLD_W ? Math.PI : Math.PI * 0.5;
             z.aimAngle = wrapZombieAngle(baseAng + Math.sin(z.patrolSweepPhase) * 1.15);
@@ -7001,9 +7321,9 @@ export class GameEngine implements WorldView {
         }
       } else {
         // =====================================================================
-        // BRUTE (Heavy/Big Zombie) = 100% BLIND, SOUND-ONLY!
+        // BRUTE (Heavy/Big Zombie) = 100% BLIND, SOUND-ONLY (Forest + Mansion Corridors)!
         // Completely blind: NEVER aggros from line-of-sight or visual proximity alone.
-        // Slowly lumbers toward nearby Sound Ripples (gunfire, crates, shrines, decoys).
+        // Slowly lumbers toward nearby Sound Ripples (running, gunfire, dodging, crates, shrines).
         // =====================================================================
         z.ambushActive = false;
 
@@ -7069,7 +7389,9 @@ export class GameEngine implements WorldView {
           let meleeBestD = 44;
           for (let si = 0; si < survCount; si++) {
             const s = this.survivors[si];
-            if (!s.alive || this.inOwnRoom(s)) continue;
+            if (!s.alive || this.isSafelyInLockedRoom(s) || this.isSurvivorProtectedFromPoint(s, z.x, z.y)) {
+              continue;
+            }
             const sd = Math.hypot(s.x - z.x, s.y - z.y);
             if (sd <= meleeBestD) {
               meleeBestD = sd;
@@ -7095,11 +7417,7 @@ export class GameEngine implements WorldView {
             const nd = Math.hypot(ndx, ndy);
             if (nd > 18) {
               const lumberSpd = z.speed * 0.88 * slowMult;
-              const step = lumberSpd * dt;
-              this.nav.moveWithCollision(z, (ndx / nd) * step, (ndy / nd) * step, this.rooms, false);
-              keepOutsideMansion();
-              if (Math.abs(ndx) > 1) z.facing = ndx > 0 ? 1 : -1;
-              z.aimAngle = Math.atan2(ndy, ndx);
+              this.moveZombieTowardPoint(z, z.noiseTargetX!, z.noiseTargetY!, lumberSpd, dt, true);
               z.walkPhase += dt * 5.2;
             } else {
               z.aggroNoiseT = 0;
@@ -7111,15 +7429,93 @@ export class GameEngine implements WorldView {
           const hdy = z.homeY - z.y;
           const hd = Math.hypot(hdx, hdy);
           if (hd > 16) {
-            const step = z.speed * 0.44 * slowMult * dt;
-            this.nav.moveWithCollision(z, (hdx / hd) * step, (hdy / hd) * step, this.rooms, false);
-            keepOutsideMansion();
-            if (Math.abs(hdx) > 1) z.facing = hdx > 0 ? 1 : -1;
-            z.aimAngle = Math.atan2(hdy, hdx);
+            if (isPointInMansion(z.x, z.y)) {
+              this.moveZombieTowardPoint(z, z.homeX, z.homeY, z.speed * 0.44 * slowMult, dt, true);
+            } else {
+              const step = z.speed * 0.44 * slowMult * dt;
+              this.nav.moveWithCollision(z, (hdx / hd) * step, (hdy / hd) * step, this.rooms, false);
+              keepOutsideMansion();
+              if (Math.abs(hdx) > 1) z.facing = hdx > 0 ? 1 : -1;
+              z.aimAngle = Math.atan2(hdy, hdx);
+            }
             z.walkPhase += dt * 3.4;
+          } else {
+            this.zombieChasePaths.delete(z.id);
           }
         }
       }
+    }
+  }
+
+  private moveZombieTowardPoint(
+    z: WoodlandZombie,
+    tx: number,
+    ty: number,
+    speed: number,
+    dt: number,
+    isMonsterNav: boolean,
+  ): void {
+    if (speed <= 0 || dt <= 0) return;
+    const dx = tx - z.x;
+    const dy = ty - z.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= 1) return;
+    const step = speed * dt;
+
+    const needsMansionNav =
+      (isPointInMansion(z.x, z.y) || isPointInMansion(tx, ty)) &&
+      !this.nav.hasLineOfSight(z.x, z.y, tx, ty, this.rooms);
+
+    if (!needsMansionNav) {
+      this.zombieChasePaths.delete(z.id);
+      this.nav.moveWithCollision(z, (dx / dist) * step, (dy / dist) * step, this.rooms, isMonsterNav);
+      if (Math.abs(dx) > 1) z.facing = dx > 0 ? 1 : -1;
+      z.aimAngle = Math.atan2(dy, dx);
+      return;
+    }
+
+    let cached = this.zombieChasePaths.get(z.id);
+    if (cached) {
+      cached.cd = Math.max(0, cached.cd - dt);
+    }
+    if (
+      !cached ||
+      cached.cd <= 0 ||
+      cached.idx >= cached.path.length ||
+      Math.hypot(cached.tx - tx, cached.ty - ty) > 44
+    ) {
+      const path = this.nav.findPath(
+        z.x,
+        z.y,
+        tx,
+        ty,
+        this.rooms,
+        { id: `z_${z.id}` },
+        isMonsterNav,
+      );
+      cached = { path, idx: 0, tx, ty, cd: 0.65 };
+      this.zombieChasePaths.set(z.id, cached);
+    }
+
+    while (cached.idx < cached.path.length) {
+      const wp = cached.path[cached.idx];
+      if (Math.hypot(wp.x - z.x, wp.y - z.y) <= 14) {
+        cached.idx++;
+      } else {
+        break;
+      }
+    }
+
+    const wp = cached.idx < cached.path.length ? cached.path[cached.idx] : null;
+    const gx = wp ? wp.x : tx;
+    const gy = wp ? wp.y : ty;
+    const wdx = gx - z.x;
+    const wdy = gy - z.y;
+    const wd = Math.hypot(wdx, wdy);
+    if (wd > 1) {
+      this.nav.moveWithCollision(z, (wdx / wd) * step, (wdy / wd) * step, this.rooms, isMonsterNav);
+      if (Math.abs(wdx) > 1) z.facing = wdx > 0 ? 1 : -1;
+      z.aimAngle = Math.atan2(wdy, wdx);
     }
   }
 
@@ -7224,7 +7620,7 @@ export class GameEngine implements WorldView {
     if (
       doorRm &&
       !doorRm.doorBroken &&
-      this.distanceToDoorBox(doorRm, z.x, z.y) <= z.radius + 36 + DOOR_HITBOX_SAFETY_MARGIN
+      this.isAlignedInFrontOfDoor(doorRm, z.x, z.y, z.radius, 24, 24)
     ) {
       let doorDmg = isBrute ? Math.round(z.dmg * 1.22) : z.dmg;
       const braced = isBrute && Boolean(doorRm.doorBraceArmed);
@@ -7294,7 +7690,13 @@ export class GameEngine implements WorldView {
    * delivers telegraphed slams (Brute slams arm Perfect Brace!), breaches broken doors,
    * and flanks exposed survivors.
    */
-  private updateRaidZombie(z: WoodlandZombie, raid: RaidZombieMeta, dt: number): void {
+  private updateRaidZombie(
+    z: WoodlandZombie,
+    raid: RaidZombieMeta,
+    dt: number,
+    survAggroCounts: number[],
+    aggroCapR: number,
+  ): void {
     raid.attackingDoor = false;
     if (raid.repathCd > 0) raid.repathCd -= dt;
     const isBrute = (z.archetype ?? raid.archetype) === 'brute';
@@ -7362,7 +7764,7 @@ export class GameEngine implements WorldView {
       if (
         rm &&
         !rm.doorBroken &&
-        this.distanceToDoorBox(rm, z.x, z.y) <= z.radius + 36 + DOOR_HITBOX_SAFETY_MARGIN
+        this.isAlignedInFrontOfDoor(rm, z.x, z.y, z.radius, 24, 24)
       ) {
         raid.attackingDoor = true;
       }
@@ -7403,13 +7805,193 @@ export class GameEngine implements WorldView {
       }
     }
 
+    // 3. Asymmetric Senses Priority (Indoor Corridors & Forest):
+    //    - STALKERS (Sight-Only / Deaf): immediately break off door-locks/patrols to chase exposed
+    //      survivors spotted in their directional vision cone + unobstructed LOS.
+    //    - BRUTES (Sound-Only / Blind): break off distant door-locks/patrols to lumber toward
+    //      nearby Sound Ripples (running, gunfire, dodging, crates, shrines).
+    if (!isBrute) {
+      z.aggroNoiseT = 0;
+      z.noiseTargetX = undefined;
+      z.noiseTargetY = undefined;
+
+      const wasChasing = Boolean(z.ambushActive);
+      const sightRange = z.sightRange ?? Config.ZOMBIE_ARCHETYPES.stalker.sightRange;
+      const baseHalfAng = z.visionHalfAngle ?? Config.ZOMBIE_ARCHETYPES.stalker.visionHalfAngle;
+      const coneHalfAng = wasChasing ? Math.min(1.05, baseHalfAng * 1.32) : baseHalfAng;
+      const bodyBump = Config.ZOMBIE_ARCHETYPES.stalker.bodyBumpRange;
+      const heading = z.aimAngle ?? (z.facing >= 0 ? 0 : Math.PI);
+
+      let spottedTarget: Survivor | null = null;
+      let spottedIdx = -1;
+      let bestDist = sightRange;
+
+      for (let si = 0; si < this.survivors.length; si++) {
+        const s = this.survivors[si];
+        if (!s.alive || this.isSafelyInLockedRoom(s) || this.isSurvivorProtectedFromPoint(s, z.x, z.y)) {
+          continue;
+        }
+        const dx = s.x - z.x;
+        const dy = s.y - z.y;
+        const d = Math.hypot(dx, dy);
+        if (d > bestDist) continue;
+        if (!wasChasing && survAggroCounts[si] >= Config.WOODS_MAX_SIMULTANEOUS_AGGRO) {
+          continue;
+        }
+        let angDiff = Math.atan2(dy, dx) - heading;
+        while (angDiff > Math.PI) angDiff -= Math.PI * 2;
+        while (angDiff < -Math.PI) angDiff += Math.PI * 2;
+        if (Math.abs(angDiff) > coneHalfAng && d > bodyBump) continue;
+        if (!this.nav.hasLineOfSight(z.x, z.y, s.x, s.y, this.rooms)) continue;
+
+        bestDist = d;
+        spottedTarget = s;
+        spottedIdx = si;
+      }
+
+      if (spottedTarget) {
+        if (!wasChasing && spottedIdx >= 0) {
+          survAggroCounts[spottedIdx]++;
+        }
+        z.ambushActive = true;
+        raid.attackingDoor = false;
+        const chaseSpd =
+          Math.max(
+            z.speed,
+            Math.round(Config.ZOMBIE_ARCHETYPES.stalker.sprintSpd * this.zombieScaling.spdMult),
+          ) * slowMult;
+        this.moveZombieTowardPoint(z, spottedTarget.x, spottedTarget.y, chaseSpd, dt, true);
+        z.walkPhase += dt * 11.2;
+        raid.repathCd = Math.min(raid.repathCd, 0.25);
+        raid.pathIdx = raid.path.length;
+        return;
+      }
+
+      if (wasChasing) {
+        z.ambushActive = false;
+        this.zombieChasePaths.delete(z.id);
+        raid.repathCd = 0;
+        raid.pathIdx = raid.path.length;
+      }
+    } else {
+      z.ambushActive = false;
+      const wasListening = (z.aggroNoiseT ?? 0) > 0;
+      const inDoorMeleeRange = Boolean(
+        rm &&
+          !rm.doorBroken &&
+          this.isAlignedInFrontOfDoor(rm, z.x, z.y, z.radius),
+      );
+
+      if (this.noiseRipples.length > 0) {
+        let bestNoiseD = Infinity;
+        let heardRp: NoiseRipple | null = null;
+        for (let ri = 0; ri < this.noiseRipples.length; ri++) {
+          const rp = this.noiseRipples[ri];
+          if (rp.life < rp.maxLife * 0.2) continue;
+          // If already slamming a closed door, ignore gunfire/noise coming from safely behind that same door
+          if (inDoorMeleeRange && rm && rp.sourceId && rp.sourceId === rm.ownerId) {
+            let srcSafe = false;
+            for (let si = 0; si < this.survivors.length; si++) {
+              const sv = this.survivors[si];
+              if (sv.id === rp.sourceId) {
+                srcSafe = this.isSafelyInLockedRoom(sv);
+                break;
+              }
+            }
+            if (srcSafe) {
+              continue;
+            }
+          }
+          const hearRange = Math.min(
+            Config.ZOMBIE_ARCHETYPES.brute.hearRange,
+            Math.max(195, rp.loudness * 1.15),
+          );
+          const nd = Math.hypot(rp.x - z.x, rp.y - z.y);
+          if (nd <= hearRange && nd < bestNoiseD) {
+            bestNoiseD = nd;
+            heardRp = rp;
+          }
+        }
+
+        if (heardRp) {
+          let blockedByCap = false;
+          let nearestSurvIdx = -1;
+          let nearestSurvD: number = aggroCapR;
+          for (let si = 0; si < this.survivors.length; si++) {
+            const s = this.survivors[si];
+            if (!s.alive) continue;
+            const sd = Math.hypot(s.x - heardRp.x, s.y - heardRp.y);
+            if (sd < nearestSurvD) {
+              nearestSurvD = sd;
+              nearestSurvIdx = si;
+            }
+          }
+          if (
+            !wasListening &&
+            nearestSurvIdx >= 0 &&
+            survAggroCounts[nearestSurvIdx] >= Config.WOODS_MAX_SIMULTANEOUS_AGGRO
+          ) {
+            blockedByCap = true;
+          }
+          if (!blockedByCap) {
+            if (!wasListening && nearestSurvIdx >= 0) {
+              survAggroCounts[nearestSurvIdx]++;
+            }
+            z.aggroNoiseT = 5.4;
+            z.noiseTargetX = heardRp.x;
+            z.noiseTargetY = heardRp.y;
+            z.heardRippleT = 1.25;
+          }
+        }
+      }
+
+      const hasNoiseLead =
+        (z.aggroNoiseT ?? 0) > 0 &&
+        z.noiseTargetX !== undefined &&
+        z.noiseTargetY !== undefined;
+
+      if (hasNoiseLead) {
+        const ndx = z.noiseTargetX! - z.x;
+        const ndy = z.noiseTargetY! - z.y;
+        const nd = Math.hypot(ndx, ndy);
+        if (nd > 18) {
+          const lumberSpd = z.speed * 0.92 * slowMult;
+          this.moveZombieTowardPoint(z, z.noiseTargetX!, z.noiseTargetY!, lumberSpd, dt, true);
+          z.walkPhase += dt * 5.6;
+          raid.repathCd = Math.min(raid.repathCd, 0.25);
+          raid.pathIdx = raid.path.length;
+          return;
+        }
+        z.aggroNoiseT = 0;
+        this.zombieChasePaths.delete(z.id);
+        raid.repathCd = 0;
+        raid.pathIdx = raid.path.length;
+      }
+    }
+
     if (!rm || !owner) return;
 
-    // 3. If target door is intact, march to door exterior and deal telegraphed slams
+    // 4. If target door is intact, march to door exterior and deal telegraphed slams
     if (!rm.doorBroken) {
-      const doorBoxDist = this.distanceToDoorBox(rm, z.x, z.y);
-      if (doorBoxDist <= z.radius + 26 + DOOR_HITBOX_SAFETY_MARGIN) {
+      // Allow small ±14px vertical spread (within ±18px) when 2+ raid zombies share a doorway front
+      let sameDoorIdx = 0;
+      let sameDoorCount = 0;
+      for (let zi = 0; zi < this.zombies.length; zi++) {
+        const oz = this.zombies[zi];
+        if (!oz.alive) continue;
+        const oraid = this.raidZombies.get(oz.id);
+        if (oraid && oraid.targetRoomId === rm.id) {
+          if (oz.id === z.id) sameDoorIdx = sameDoorCount;
+          sameDoorCount++;
+        }
+      }
+      const laneOffsetY = sameDoorCount <= 1 ? 0 : sameDoorIdx % 2 === 0 ? -14 : 14;
+      const targetOutX = rm.door.outX;
+      const targetOutY = rm.door.outY + laneOffsetY;
+
+      if (this.isAlignedInFrontOfDoor(rm, z.x, z.y, z.radius)) {
         raid.attackingDoor = true;
+        z.ambushActive = false;
         z.aimAngle = Math.atan2(rm.door.y - z.y, rm.door.x - z.x);
         z.facing = rm.door.x >= z.x ? 1 : -1;
         z.walkPhase += dt * (isBrute ? 4.4 : 5.6);
@@ -7429,27 +8011,47 @@ export class GameEngine implements WorldView {
               this.audio.play('clubWindup', 0.85);
             }
           }
+        } else if (
+          (!z.atkPhase || z.atkPhase === 'idle') &&
+          (Math.abs(targetOutX - z.x) > 8 || Math.abs(targetOutY - z.y) > 6)
+        ) {
+          const settleSpd = z.speed * slowMult * 0.72;
+          this.moveZombieTowardPoint(z, targetOutX, targetOutY, settleSpd, dt, false);
+          z.aimAngle = Math.atan2(rm.door.y - z.y, rm.door.x - z.x);
+          z.facing = rm.door.x >= z.x ? 1 : -1;
         }
         return;
       }
 
-      // Advance along cached path toward target room's door exterior (zero allocations)
-      if (raid.pathIdx >= raid.path.length && raid.repathCd <= 0) {
-        raid.path = this.nav.findPath(
-          z.x,
-          z.y,
-          rm.door.outX,
-          rm.door.outY,
-          this.rooms,
-          { id: `raid_${z.id}` },
-          true,
-        );
-        raid.pathIdx = 0;
-        raid.repathCd = 1.3;
+      const directFinalApproach =
+        Math.hypot(targetOutX - z.x, targetOutY - z.y) <= 58 &&
+        this.nav.hasLineOfSight(z.x, z.y, targetOutX, targetOutY, this.rooms);
+
+      let gx = targetOutX;
+      let gy = targetOutY;
+      let wp: { x: number; y: number } | null = null;
+      if (!directFinalApproach) {
+        // Advance along cached path toward target room's door exterior (zero allocations)
+        if (raid.pathIdx >= raid.path.length && raid.repathCd <= 0) {
+          raid.path = this.nav.findPath(
+            z.x,
+            z.y,
+            targetOutX,
+            targetOutY,
+            this.rooms,
+            { id: `raid_${z.id}` },
+            true,
+          );
+          raid.pathIdx = 0;
+          raid.repathCd = 1.3;
+        }
+        wp = raid.pathIdx < raid.path.length ? raid.path[raid.pathIdx] : null;
+        if (wp) {
+          gx = wp.x;
+          gy = wp.y;
+        }
       }
-      const wp = raid.pathIdx < raid.path.length ? raid.path[raid.pathIdx] : null;
-      const gx = wp ? wp.x : rm.door.outX;
-      const gy = wp ? wp.y : rm.door.outY;
+
       const wdx = gx - z.x;
       const wdy = gy - z.y;
       const wd = Math.hypot(wdx, wdy);
@@ -7457,7 +8059,7 @@ export class GameEngine implements WorldView {
         raid.pathIdx++;
       } else if (wd > 1) {
         const moveSpd = (isBrute ? z.speed : Math.max(z.speed, 94)) * slowMult;
-        z.ambushActive = !isBrute;
+        z.ambushActive = false;
         const step = moveSpd * dt;
         const prevX = z.x;
         const prevY = z.y;
@@ -7471,8 +8073,8 @@ export class GameEngine implements WorldView {
           raid.path = this.nav.findPath(
             z.x,
             z.y,
-            rm.door.outX,
-            rm.door.outY,
+            targetOutX,
+            targetOutY,
             this.rooms,
             { id: `raid_${z.id}` },
             true,
@@ -7484,17 +8086,15 @@ export class GameEngine implements WorldView {
       return;
     }
 
-    // 4. Target door is already broken -> push directly toward the room's owner
+    // 5. Target door is already broken -> push directly toward the room's owner
     const odx = owner.x - z.x;
     const ody = owner.y - z.y;
     const od = Math.max(0.001, Math.hypot(odx, ody));
     z.aimAngle = Math.atan2(ody, odx);
     if (od > 24) {
       const pushSpd = (isBrute ? z.speed : Math.max(z.speed, 102)) * slowMult;
-      z.ambushActive = !isBrute;
-      const step = pushSpd * dt;
-      this.nav.moveWithCollision(z, (odx / od) * step, (ody / od) * step, this.rooms, true);
-      if (Math.abs(odx) > 1) z.facing = odx > 0 ? 1 : -1;
+      z.ambushActive = !isBrute && this.nav.hasLineOfSight(z.x, z.y, owner.x, owner.y, this.rooms);
+      this.moveZombieTowardPoint(z, owner.x, owner.y, pushSpd, dt, true);
       z.walkPhase += dt * (isBrute ? 6.6 : 9.8);
     }
   }
@@ -8400,8 +9000,12 @@ export class GameEngine implements WorldView {
       this.bloodhoundTimer = 0;
     }
 
-    // Daylight light-burn pressure (suppressed underground inside the Hell Zone)
-    if (this.phase === 'DAY' && !this.hellZone.isInside(m.x, m.y)) {
+    // Daylight light-burn pressure (suppressed underground inside the Hell Zone,
+    // or inside the Center Summoning Circle while Hell Zone is locked below Lv.10)
+    const inCenterCircleShelter =
+      !this.isHellZoneUnlocked() &&
+      Math.hypot(m.x - Config.CENTER_X, m.y - Config.CENTER_Y) <= Config.CIRCLE_R + 18;
+    if (this.phase === 'DAY' && !this.hellZone.isInside(m.x, m.y) && !inCenterCircleShelter) {
       m.hp = Math.max(1, m.hp - 3 * dt);
       if (Math.random() < 0.25) {
         this.spawnParticles(m.x + (Math.random() - 0.5) * 20, m.y - 18, '#fde047', 1, 28);

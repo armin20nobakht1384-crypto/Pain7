@@ -60,6 +60,9 @@ export class GameRuntime {
   private readonly keys = new Set<string>();
   private pointerId: number | null = null;
   private pointerMoved = false;
+  private bedPeekActive = false;
+  private peekOriginX = 0;
+  private peekOriginY = 0;
 
   private resizeObserver: ResizeObserver | null = null;
 
@@ -208,6 +211,10 @@ export class GameRuntime {
     if (cmd.type === 'buyOrUpgrade' || cmd.type === 'sellSlot') {
       this.engine.previewBuildKind = null;
     }
+    if (cmd.type === 'wakeUp') {
+      this.bedPeekActive = false;
+      this.renderer.resetBedPeek(false);
+    }
     this.engine.dispatch(pl.id, cmd);
     this.emitHudNow();
   }
@@ -254,7 +261,9 @@ export class GameRuntime {
   private clearInputs(): void {
     this.keys.clear();
     this.pointerId = null;
+    this.bedPeekActive = false;
     this.renderer.joy.active = false;
+    this.renderer.setBedPeekTarget(0, 0);
     const pl = this.engine.getPlayer();
     if (pl) {
       this.engine.dispatch(pl.id, { type: 'setManualFireHeld', held: false });
@@ -328,22 +337,58 @@ export class GameRuntime {
     const p = this.screenPos(e.clientX, e.clientY);
     this.pointerId = e.pointerId;
     this.pointerMoved = false;
+    const pSurv = this.engine.getPlayerSurvivor();
+    if (pSurv && pSurv.isSleeping) {
+      this.bedPeekActive = true;
+      this.peekOriginX = p.x;
+      this.peekOriginY = p.y;
+      this.renderer.joy.active = false;
+      return;
+    }
+    this.bedPeekActive = false;
     this.renderer.joy = { active: true, sx: p.x, sy: p.y, cx: p.x, cy: p.y };
   };
 
   private readonly onPointerMove = (e: PointerEvent) => {
     if (e.pointerId !== this.pointerId) return;
+    const pSurv = this.engine.getPlayerSurvivor();
+    const isRestingInBed = Boolean(pSurv && pSurv.isSleeping);
+
+    if (this.bedPeekActive || isRestingInBed) {
+      const originX = this.bedPeekActive ? this.peekOriginX : this.renderer.joy.sx;
+      const originY = this.bedPeekActive ? this.peekOriginY : this.renderer.joy.sy;
+      if (!this.bedPeekActive) {
+        this.bedPeekActive = true;
+        this.peekOriginX = originX;
+        this.peekOriginY = originY;
+        this.renderer.joy.active = false;
+      }
+      const p = this.screenPos(e.clientX, e.clientY);
+      const dx = p.x - originX;
+      const dy = p.y - originY;
+      const d = Math.hypot(dx, dy);
+      if (d > 12) this.pointerMoved = true;
+
+      if (d > 10) {
+        const a = Math.atan2(dy, dx);
+        const norm = Math.min(1, (d - 10) / 78);
+        const eased = norm * (0.55 + 0.45 * norm);
+        const maxPeek = 145;
+        this.renderer.setBedPeekTarget(Math.cos(a) * eased * maxPeek, Math.sin(a) * eased * maxPeek);
+      } else {
+        this.renderer.setBedPeekTarget(0, 0);
+      }
+      return;
+    }
+
     if (!this.renderer.joy.active) return;
     const p = this.screenPos(e.clientX, e.clientY);
     const dx = p.x - this.renderer.joy.sx;
     const dy = p.y - this.renderer.joy.sy;
     const d = Math.hypot(dx, dy);
 
-    // Prevent accidental micro-drags while tapping floor build slots from pulling a resting player off their bed
-    const pSurv = this.engine.getPlayerSurvivor();
-    const isRestingInBed = Boolean(pSurv && pSurv.isSleeping);
-    const deadzone = isRestingInBed ? 26 : 6;
-    const tapThreshold = isRestingInBed ? 16 : 10;
+    const deadzone = 6;
+    const tapThreshold = 10;
 
     if (d > tapThreshold) this.pointerMoved = true;
     const c = Math.min(d, 38);
@@ -374,6 +419,10 @@ export class GameRuntime {
     const p = this.screenPos(e.clientX, e.clientY);
     this.renderer.joy.active = false;
     this.pointerId = null;
+    if (this.bedPeekActive) {
+      this.bedPeekActive = false;
+      this.renderer.setBedPeekTarget(0, 0);
+    }
 
     const pl = this.engine.getPlayer();
     if (pl) this.engine.dispatch(pl.id, { type: 'moveVec', dx: 0, dy: 0 });
@@ -435,7 +484,7 @@ export class GameRuntime {
     const dt = Math.min((now - this.lastTime) / 1000, Config.MAX_DT);
     this.lastTime = now;
 
-    if (this.engine.mode === 'PLAYING' && !this.renderer.joy.active) {
+    if (this.engine.mode === 'PLAYING' && !this.renderer.joy.active && !this.bedPeekActive) {
       const dx =
         (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
         (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
@@ -443,7 +492,15 @@ export class GameRuntime {
         (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0) -
         (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0);
       const pl = this.engine.getPlayer();
-      if (pl && (dx || dy)) {
+      const pSurv = this.engine.getPlayerSurvivor();
+      if (pSurv && pSurv.isSleeping) {
+        if (dx || dy) {
+          const ang = Math.atan2(dy, dx);
+          this.renderer.setBedPeekTarget(Math.cos(ang) * 145, Math.sin(ang) * 145);
+        } else {
+          this.renderer.setBedPeekTarget(0, 0);
+        }
+      } else if (pl && (dx || dy)) {
         this.engine.dispatch(pl.id, { type: 'moveVec', dx, dy });
       } else if (pl && (!('path' in pl) || pl.path.length === 0)) {
         this.engine.dispatch(pl.id, { type: 'moveVec', dx: 0, dy: 0 });

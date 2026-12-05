@@ -166,6 +166,10 @@ export class Renderer25D {
   private roomFlickerT = 0;
   private roomFlickerCooldown = 0;
   private wasMonsterNearPlayerDoor = false;
+  private bedPeekX = 0;
+  private bedPeekY = 0;
+  private bedPeekTargetX = 0;
+  private bedPeekTargetY = 0;
 
   constructor(canvas: HTMLCanvasElement, engine: GameEngine, _assets: AssetManager, nav: GridNav) {
     this.canvas = canvas;
@@ -219,10 +223,48 @@ export class Renderer25D {
     this.clampCam();
   }
 
+  setBedPeekTarget(dx: number, dy: number): void {
+    const maxRadius = 145;
+    const dist = Math.hypot(dx, dy);
+    if (dist > maxRadius && dist > 0.001) {
+      const scale = maxRadius / dist;
+      this.bedPeekTargetX = dx * scale;
+      this.bedPeekTargetY = dy * scale;
+    } else {
+      this.bedPeekTargetX = dx;
+      this.bedPeekTargetY = dy;
+    }
+  }
+
+  resetBedPeek(immediate = false): void {
+    this.bedPeekTargetX = 0;
+    this.bedPeekTargetY = 0;
+    if (immediate) {
+      this.bedPeekX = 0;
+      this.bedPeekY = 0;
+    }
+  }
+
   updateCam(dt: number): void {
     const desired = Config.CAM_ZOOM;
     this.cam.zoom += (desired - this.cam.zoom) * (1 - Math.exp(-10 * dt));
     if (Math.abs(desired - this.cam.zoom) < 0.001) this.cam.zoom = desired;
+    const pSurvCheck = this.engine.getPlayerSurvivor();
+    if (
+      this.engine.mode !== 'PLAYING' ||
+      !pSurvCheck ||
+      !pSurvCheck.alive ||
+      !pSurvCheck.isSleeping
+    ) {
+      this.bedPeekTargetX = 0;
+      this.bedPeekTargetY = 0;
+    }
+    const peekLerp = 1 - Math.exp(-9.5 * dt);
+    this.bedPeekX += (this.bedPeekTargetX - this.bedPeekX) * peekLerp;
+    this.bedPeekY += (this.bedPeekTargetY - this.bedPeekY) * peekLerp;
+    if (Math.abs(this.bedPeekTargetX - this.bedPeekX) < 0.25) this.bedPeekX = this.bedPeekTargetX;
+    if (Math.abs(this.bedPeekTargetY - this.bedPeekY) < 0.25) this.bedPeekY = this.bedPeekTargetY;
+
     if (this.engine.mode === 'TITLE' || this.engine.mode === 'MATCHMAKING') {
       this.cam.x = Config.CENTER_X + Math.sin(this.engine.time * 0.35) * 45;
       this.cam.y = Config.CENTER_Y + Math.cos(this.engine.time * 0.28) * 65;
@@ -230,8 +272,10 @@ export class Renderer25D {
       const target = this.engine.getPlayer();
       if (target) {
         const lerp = 1 - Math.exp(-7.5 * dt);
-        this.cam.x += (target.x - this.cam.x) * lerp;
-        this.cam.y += (target.y - this.cam.y) * lerp;
+        const goalX = target.x + this.bedPeekX;
+        const goalY = target.y + this.bedPeekY;
+        this.cam.x += (goalX - this.cam.x) * lerp;
+        this.cam.y += (goalY - this.cam.y) * lerp;
       }
     }
     if (this.siegeShakeT > 0) this.siegeShakeT = Math.max(0, this.siegeShakeT - dt);
@@ -535,12 +579,16 @@ export class Renderer25D {
       for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) if (this.nav.map[r][c] === 1) ctx.fillRect(c * T, r * T, T, T);
     }
 
-    // 5. ALL 3 FOREST GATES (North, West, East)
+    // 5. ALL 3 FOREST GATES (North, West, East) + SOUTH HELL ZONE GATE LOCK
+    const westUnlocked = this.engine.matchAccountLevel >= 6;
+    const eastUnlocked = this.engine.matchAccountLevel >= 10;
+    const hellUnlocked = this.engine.matchAccountLevel >= 10;
+
     ctx.save();
     ctx.strokeStyle = '#4ade80';
     ctx.lineWidth = 2;
     ctx.setLineDash(DASH_6_6);
-    // North Gate
+    // North Gate (always unlocked)
     if (isRectInFrustum(Config.WOODS_GATE_X - 100, -30, 200, 60, f)) {
       ctx.beginPath();
       ctx.moveTo(Config.WOODS_GATE_X - Config.WOODS_GATE_HALF_W, 0);
@@ -551,27 +599,111 @@ export class Renderer25D {
       ctx.textAlign = 'center';
       ctx.fillText('▲ N · FOREST GATE', Config.WOODS_GATE_X, -9);
     }
-    // West Gate
-    if (isRectInFrustum(-40, Config.WEST_GATE_Y - 80, 90, 160, f)) {
-      ctx.beginPath();
-      ctx.moveTo(0, Config.WEST_GATE_Y - Config.SIDE_GATE_HALF_H);
-      ctx.lineTo(0, Config.WEST_GATE_Y + Config.SIDE_GATE_HALF_H);
-      ctx.stroke();
-      ctx.fillStyle = '#fbbf24';
-      ctx.font = 'bold 9px monospace';
-      ctx.textAlign = 'right';
-      ctx.fillText('◀ W · BRAMBLE', -8, Config.WEST_GATE_Y + 3);
+
+    // West Gate (Unlocks Lv.6)
+    if (isRectInFrustum(-80, Config.WEST_GATE_Y - 85, 160, 170, f)) {
+      if (westUnlocked) {
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2;
+        ctx.setLineDash(DASH_6_6);
+        ctx.beginPath();
+        ctx.moveTo(0, Config.WEST_GATE_Y - Config.SIDE_GATE_HALF_H);
+        ctx.lineTo(0, Config.WEST_GATE_Y + Config.SIDE_GATE_HALF_H);
+        ctx.stroke();
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 9px monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText('◀ W · BRAMBLE', -8, Config.WEST_GATE_Y + 3);
+      } else {
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(0, Config.WEST_GATE_Y - Config.SIDE_GATE_HALF_H, 40, Config.SIDE_GATE_HALF_H * 2);
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(2, Config.WEST_GATE_Y - Config.SIDE_GATE_HALF_H);
+        ctx.lineTo(2, Config.WEST_GATE_Y + Config.SIDE_GATE_HALF_H);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.fillRect(4, Config.WEST_GATE_Y - 11, 52, 22);
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(4, Config.WEST_GATE_Y - 11, 52, 22);
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('🔒 LV.6', 30, Config.WEST_GATE_Y + 4);
+      }
     }
-    // East Gate
-    if (isRectInFrustum(Config.WORLD_W - 50, Config.EAST_GATE_Y - 80, 90, 160, f)) {
-      ctx.beginPath();
-      ctx.moveTo(Config.WORLD_W, Config.EAST_GATE_Y - Config.SIDE_GATE_HALF_H);
-      ctx.lineTo(Config.WORLD_W, Config.EAST_GATE_Y + Config.SIDE_GATE_HALF_H);
-      ctx.stroke();
-      ctx.fillStyle = '#5eead4';
-      ctx.font = 'bold 9px monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText('E · GLADE ▶', Config.WORLD_W + 8, Config.EAST_GATE_Y + 3);
+
+    // East Gate (Unlocks Lv.10)
+    if (isRectInFrustum(Config.WORLD_W - 80, Config.EAST_GATE_Y - 85, 160, 170, f)) {
+      if (eastUnlocked) {
+        ctx.strokeStyle = '#5eead4';
+        ctx.lineWidth = 2;
+        ctx.setLineDash(DASH_6_6);
+        ctx.beginPath();
+        ctx.moveTo(Config.WORLD_W, Config.EAST_GATE_Y - Config.SIDE_GATE_HALF_H);
+        ctx.lineTo(Config.WORLD_W, Config.EAST_GATE_Y + Config.SIDE_GATE_HALF_H);
+        ctx.stroke();
+        ctx.fillStyle = '#5eead4';
+        ctx.font = 'bold 9px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText('E · GLADE ▶', Config.WORLD_W + 8, Config.EAST_GATE_Y + 3);
+      } else {
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(
+          Config.WORLD_W - 40,
+          Config.EAST_GATE_Y - Config.SIDE_GATE_HALF_H,
+          40,
+          Config.SIDE_GATE_HALF_H * 2,
+        );
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(Config.WORLD_W - 2, Config.EAST_GATE_Y - Config.SIDE_GATE_HALF_H);
+        ctx.lineTo(Config.WORLD_W - 2, Config.EAST_GATE_Y + Config.SIDE_GATE_HALF_H);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.fillRect(Config.WORLD_W - 60, Config.EAST_GATE_Y - 11, 56, 22);
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(Config.WORLD_W - 60, Config.EAST_GATE_Y - 11, 56, 22);
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('🔒 LV.10', Config.WORLD_W - 32, Config.EAST_GATE_Y + 4);
+      }
+    }
+
+    // Southern Hell Zone Gate Barrier (Unlocks Lv.10)
+    const hb = this.engine.hellZone.bounds;
+    if (!hellUnlocked && isRectInFrustum(hb.gateX - hb.gateHalfW - 20, hb.gateY - 50, hb.gateHalfW * 2 + 40, 80, f)) {
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(hb.gateX - hb.gateHalfW, hb.gateY - 38, hb.gateHalfW * 2, 38);
+      // Heavy iron vertical bars across the Hell archway
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 3;
+      for (let bx = hb.gateX - hb.gateHalfW + 14; bx <= hb.gateX + hb.gateHalfW - 14; bx += 22) {
+        ctx.beginPath();
+        ctx.moveTo(bx, hb.gateY - 36);
+        ctx.lineTo(bx, hb.gateY - 2);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(hb.gateX - hb.gateHalfW, hb.gateY - 38, hb.gateHalfW * 2, 38);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+      ctx.fillRect(hb.gateX - 42, hb.gateY - 29, 84, 22);
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(hb.gateX - 42, hb.gateY - 29, 84, 22);
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = 'bold 11px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('🔒 LV.10', hb.gateX, hb.gateY - 14);
     }
     ctx.restore();
   }
@@ -1461,6 +1593,20 @@ export class Renderer25D {
       );
       const bm = r.blackMarketPos;
       this.drawBox(ctx, bm.x, bm.y, 28, 28, r.blackMarketRepaired ? '#6d28d9' : '#475569', r.blackMarketRepaired ? '#c4b5fd' : '#94a3b8', r.blackMarketRepaired ? 'MKT' : 'RUIN', '#f8fafc');
+      if (!this.engine.isBlackMarketUnlocked()) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.74)';
+        ctx.fillRect(bm.x - 14, bm.y - 14, 28, 28);
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(bm.x - 14, bm.y - 14, 28, 28);
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 8px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('🔒', bm.x, bm.y - 1);
+        ctx.fillText('LV.6', bm.x, bm.y + 10);
+        ctx.restore();
+      }
       this.drawProceduralDoor(ctx, r, t);
       for (const sl of r.slots) {
         const b = sl.building;
@@ -3691,13 +3837,20 @@ export class Renderer25D {
     mCtx.fillStyle = '#181c24';
     mCtx.fillRect(mx(0), my(0), Config.WORLD_W * sx, Config.WORLD_H * sy);
     this.engine.hellZone.renderMinimap(mCtx, mx, my, sx, sy);
-    // 3 Forest Gate bars (North, West, East)
+    // 3 Forest Gate bars (North, West, East) + Southern Hell Gate lock
+    const miniWestOpen = this.engine.matchAccountLevel >= 6;
+    const miniEastOpen = this.engine.matchAccountLevel >= 10;
+    const miniHellOpen = this.engine.matchAccountLevel >= 10;
     mCtx.fillStyle = '#4ade80';
     mCtx.fillRect(mx(Config.WOODS_GATE_X - 72), my(-2), 144 * sx, 2.2);
-    mCtx.fillStyle = '#fbbf24';
+    mCtx.fillStyle = miniWestOpen ? '#fbbf24' : '#ef4444';
     mCtx.fillRect(mx(-2), my(Config.WEST_GATE_Y - Config.SIDE_GATE_HALF_H), 2.2, Config.SIDE_GATE_HALF_H * 2 * sy);
-    mCtx.fillStyle = '#5eead4';
+    mCtx.fillStyle = miniEastOpen ? '#5eead4' : '#ef4444';
     mCtx.fillRect(mx(Config.WORLD_W - 1), my(Config.EAST_GATE_Y - Config.SIDE_GATE_HALF_H), 2.2, Config.SIDE_GATE_HALF_H * 2 * sy);
+    if (!miniHellOpen) {
+      mCtx.fillStyle = '#ef4444';
+      mCtx.fillRect(mx(Config.CENTER_X - 80), my(Config.WORLD_H - 2), 160 * sx, 2.4);
+    }
     // Warding Brazier Shrines + subtle noise ripple rings
     for (const sh of this.engine.forestShrines) {
       mCtx.fillStyle = sh.litT > 0 ? '#fde047' : sh.cooldownT > 0 ? '#475569' : '#d97706';

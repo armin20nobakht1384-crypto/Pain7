@@ -275,15 +275,20 @@ test('3-Sided Forest World & Multi-Gate Nav: North, West, and East wings route c
   assert.equal(isPointInMansion(360, 640), true);
   assert.equal(isPointInForest(360, 1400), false, 'South Hell Zone must NOT be treated as forest');
 
-  // Path from Mansion center to West Forest must pass through West Gate corridor
+  // At default Lv.1, West/East gates are locked so pathing never crosses into locked West/East wings
+  const blockedWest = nav.findPath(Config.CENTER_X, Config.CENTER_Y, -240, 820, engine.rooms, player, false);
+  assert.equal(blockedWest.some((p) => p.x < 0), false, 'Lv.1 West Gate must block West Forest entry');
+
+  // Once Account Lv.10 unlocks West & East gates, paths route cleanly through both side corridors
+  nav.setAccountLevel(10);
   const toWest = nav.findPath(Config.CENTER_X, Config.CENTER_Y, -240, 820, engine.rooms, player, false);
-  assert.ok(toWest.length >= 2, 'Path from Mansion to West Wing must succeed');
-  assert.ok(toWest.some((p) => p.x < 0), 'Path must cross cleanly into West Forest');
+  assert.ok(toWest.length >= 2, 'Path from Mansion to West Wing must succeed at Lv.10');
+  assert.ok(toWest.some((p) => p.x < 0), 'Path must cross cleanly into West Forest at Lv.10');
 
   // Path from Mansion center to East Forest must pass through East Gate corridor
   const toEast = nav.findPath(Config.CENTER_X, Config.CENTER_Y, 980, 820, engine.rooms, player, false);
-  assert.ok(toEast.length >= 2, 'Path from Mansion to East Wing must succeed');
-  assert.ok(toEast.some((p) => p.x > Config.WORLD_W), 'Path must cross cleanly into East Forest');
+  assert.ok(toEast.length >= 2, 'Path from Mansion to East Wing must succeed at Lv.10');
+  assert.ok(toEast.some((p) => p.x > Config.WORLD_W), 'Path must cross cleanly into East Forest at Lv.10');
 
   // Forest loot, crates, emeralds, and shrines span all 3 wings
   assert.equal(engine.forestShrines.length, 3, 'Must spawn 3 Forest Warding Shrines (North, West, East)');

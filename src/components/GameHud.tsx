@@ -439,6 +439,7 @@ export function GameHud({
   const fireHandledPointerRef = useRef<boolean>(false);
   const dodgeHandledPointerRef = useRef<boolean>(false);
   const fireModeHandledPointerRef = useRef<boolean>(false);
+  const wakeUpHandledPointerRef = useRef<boolean>(false);
   const [isFireHeld, setIsFireHeld] = useState<boolean>(false);
 
   if (drawerKey !== prevDrawerKeyRef.current) {
@@ -1651,12 +1652,14 @@ export function GameHud({
           </div>
         )}
 
-        {/* LEFT-HAND ERGONOMIC COMBAT CLUSTER (DODGE + AUTO/MANUAL TOGGLE + MANUAL FIRE) */}
+        {/* LOWER-HUD ACTION ROW: LEFT COMBAT CLUSTER + EXPLICIT WAKE UP BUTTON (RIGHT) */}
         {surv && surv.alive && (
-          <div
-            data-testid="left-combat-cluster"
-            className="pointer-events-none self-start flex flex-col items-start gap-2 mb-[14px] ml-0.5"
-          >
+          <div className="pointer-events-none flex items-end justify-between gap-2 w-full">
+            {/* LEFT-HAND ERGONOMIC COMBAT CLUSTER (DODGE + AUTO/MANUAL TOGGLE + MANUAL FIRE) */}
+            <div
+              data-testid="left-combat-cluster"
+              className="pointer-events-none self-start flex flex-col items-start gap-2 mb-[14px] ml-0.5"
+            >
             {/* Compact Crisp AUTO / MANUAL Fire Mode Toggle Pill */}
             <button
               type="button"
@@ -1921,6 +1924,50 @@ export function GameHud({
                   );
                 })()}
             </div>
+          </div>
+
+          {surv.isSleeping && hud.mode === 'PLAYING' && (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="wake-up-btn"
+              aria-label="Wake Up and Leave Bed"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                wakeUpHandledPointerRef.current = true;
+                onDispatch({ type: 'wakeUp' });
+              }}
+              onPointerUp={(e) => e.stopPropagation()}
+              onPointerCancel={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!wakeUpHandledPointerRef.current) {
+                  onDispatch({ type: 'wakeUp' });
+                }
+                wakeUpHandledPointerRef.current = false;
+                e.currentTarget.blur();
+              }}
+              onContextMenu={(e) => e.preventDefault()}
+              className="pointer-events-auto touch-none select-none ml-auto self-end mb-[14px] mr-0.5 min-h-[54px] px-4 py-2 rounded-2xl border-2 border-amber-200 bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-[0_10px_24px_rgba(245,158,11,0.45)] flex items-center gap-2 cursor-pointer active:scale-95 transition-transform shrink-0"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="w-5 h-5 shrink-0"
+                aria-hidden="true"
+              >
+                <path d="M12 19V5" />
+                <path d="M5 12l7-7 7 7" />
+              </svg>
+              <span className="text-[12px] font-black tracking-[0.08em] uppercase whitespace-nowrap">
+                WAKE UP
+              </span>
+            </button>
+          )}
           </div>
         )}
 

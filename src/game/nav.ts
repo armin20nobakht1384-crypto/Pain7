@@ -1,8 +1,11 @@
 import { Config } from './config';
 import type { Room, TileCoord, Vec2, WoodsTree } from './types';
 import {
+  FOREST_GATES,
+  type ForestGateDef,
+  type ForestWing,
+  estimateForestTravelDist,
   isPointInForest,
-  pickBestTransitionGate,
 } from './worldGeometry';
 
 export interface CollidableActor {
@@ -24,9 +27,36 @@ export class GridNav {
   readonly tile = Config.TILE;
   readonly map: Uint8Array[];
   private woodsTrees: readonly WoodsTree[] = [];
+  private accountLevel = 1;
 
   constructor() {
     this.map = this.buildTileMap();
+  }
+
+  setAccountLevel(level: number): void {
+    this.accountLevel = Math.max(1, Math.min(30, Math.round(level || 1)));
+  }
+
+  getAccountLevel(): number {
+    return this.accountLevel;
+  }
+
+  isWestGateUnlocked(): boolean {
+    return this.accountLevel >= 6;
+  }
+
+  isEastGateUnlocked(): boolean {
+    return this.accountLevel >= 10;
+  }
+
+  isHellZoneUnlocked(): boolean {
+    return this.accountLevel >= 10;
+  }
+
+  isForestWingUnlocked(wing: ForestWing): boolean {
+    if (wing === 'west') return this.isWestGateUnlocked();
+    if (wing === 'east') return this.isEastGateUnlocked();
+    return true;
   }
 
   setWoodsTrees(trees: readonly WoodsTree[]): void {
@@ -92,6 +122,12 @@ export class GridNav {
     m[20][17] = 4;
     m[21][17] = 4;
 
+    // 4. SOUTH HELL ZONE GATE (cols 7..10, row 31 — 160px wide, unlocks at Account Lv.10)
+    m[31][7] = 4;
+    m[31][8] = 4;
+    m[31][9] = 4;
+    m[31][10] = 4;
+
     return m;
   }
 
@@ -116,6 +152,12 @@ export class GridNav {
     if (c < 0 || c >= this.cols || r < 0 || r >= this.rows) return true;
     const val = this.map[r][c];
     if (val === 1) return true;
+    if (val === 4) {
+      if (c === 0 && r >= 19 && r <= 21) return !this.isWestGateUnlocked();
+      if (c === this.cols - 1 && r >= 19 && r <= 21) return !this.isEastGateUnlocked();
+      if (r === this.rows - 1 && c >= 7 && c <= 10) return !this.isHellZoneUnlocked();
+      return false;
+    }
     if (val === 3) {
       for (const rm of rooms) {
         if (c === rm.doorCol && (r === rm.doorRows[0] || r === rm.doorRows[1])) {
@@ -132,43 +174,107 @@ export class GridNav {
     return false;
   }
 
+  private pickUnlockedTransitionGate(
+    sx: number,
+    sy: number,
+    tx: number,
+    ty: number,
+    avoidThreat?: { x: number; y: number; weight?: number },
+  ): ForestGateDef {
+    const startInForest = isPointInForest(sx, sy);
+    const goalInForest = isPointInForest(tx, ty);
+    let best = FOREST_GATES[0];
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < FOREST_GATES.length; i++) {
+      const g = FOREST_GATES[i];
+      if (!this.isForestWingUnlocked(g.id)) continue;
+      const leg1 = startInForest
+        ? estimateForestTravelDist(sx, sy, g.outsideX, g.outsideY)
+        : Math.hypot(g.insideX - sx, g.insideY - sy);
+      const leg2 = goalInForest
+        ? estimateForestTravelDist(g.outsideX, g.outsideY, tx, ty)
+        : Math.hypot(tx - g.insideX, ty - g.insideY);
+      let score = leg1 + leg2;
+      if (avoidThreat) {
+        const threatDistToGate = Math.hypot(g.x - avoidThreat.x, g.y - avoidThreat.y);
+        const weight = avoidThreat.weight ?? 420;
+        if (threatDistToGate < 260) {
+          score += ((260 - threatDistToGate) / 260) * weight;
+        }
+        const segDx = g.outsideX - sx;
+        const segDy = g.outsideY - sy;
+        const segLenSq = segDx * segDx + segDy * segDy;
+        if (segLenSq > 400) {
+          const t = Math.max(
+            0,
+            Math.min(1, ((avoidThreat.x - sx) * segDx + (avoidThreat.y - sy) * segDy) / segLenSq),
+          );
+          const px = sx + segDx * t;
+          const py = sy + segDy * t;
+          const perpDist = Math.hypot(avoidThreat.x - px, avoidThreat.y - py);
+          if (perpDist < 120) {
+            score += ((120 - perpDist) / 120) * (weight * 0.85);
+          }
+        }
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        best = g;
+      }
+    }
+    return best;
+  }
+
   /**
    * Computes a lightweight waypoint list between two points that are both inside the 3-sided forest,
    * automatically routing around the NW / NE outer mansion corners when moving between wings.
    */
   private buildForestToForestPath(sx: number, sy: number, tx: number, ty: number): Vec2[] {
+    const westOpen = this.isWestGateUnlocked();
+    const eastOpen = this.isEastGateUnlocked();
+    let cTx = tx;
+    let cTy = ty;
+    if (!westOpen && cTx < 0 && cTy >= -20) {
+      cTx = 24;
+      cTy = -95;
+    }
+    if (!eastOpen && cTx > Config.WORLD_W && cTy >= -20) {
+      cTx = Config.WORLD_W - 24;
+      cTy = -95;
+    }
+
     const startWest = sx < 0 && sy >= 0;
     const startEast = sx > Config.WORLD_W && sy >= 0;
-    const goalWest = tx < 0 && ty >= 0;
-    const goalEast = tx > Config.WORLD_W && ty >= 0;
+    const goalWest = cTx < 0 && cTy >= 0;
+    const goalEast = cTx > Config.WORLD_W && cTy >= 0;
 
     if (startWest && goalEast) {
       return [
         { x: -110, y: -95 },
         { x: Config.WORLD_W + 110, y: -95 },
-        { x: tx, y: ty },
+        { x: cTx, y: cTy },
       ];
     }
     if (startEast && goalWest) {
       return [
         { x: Config.WORLD_W + 110, y: -95 },
         { x: -110, y: -95 },
-        { x: tx, y: ty },
+        { x: cTx, y: cTy },
       ];
     }
-    if ((startWest && ty < 0 && tx > 0) || (goalWest && sy < 0 && sx > 0)) {
+    if ((startWest && cTy < 0 && cTx > 0) || (goalWest && sy < 0 && sx > 0)) {
       return [
         { x: -95, y: -95 },
-        { x: tx, y: ty },
+        { x: cTx, y: cTy },
       ];
     }
-    if ((startEast && ty < 0 && tx < Config.WORLD_W) || (goalEast && sy < 0 && sx < Config.WORLD_W)) {
+    if ((startEast && cTy < 0 && cTx < Config.WORLD_W) || (goalEast && sy < 0 && sx < Config.WORLD_W)) {
       return [
         { x: Config.WORLD_W + 95, y: -95 },
-        { x: tx, y: ty },
+        { x: cTx, y: cTy },
       ];
     }
-    return [{ x: tx, y: ty }];
+    return [{ x: cTx, y: cTy }];
   }
 
   findPath(
@@ -209,6 +315,18 @@ export class GridNav {
 
     // 0c. Heading from Mansion (or Forest) down into bottom Hell Zone via South Gate
     if (!startInHell && goalInHell) {
+      if (!this.isHellZoneUnlocked()) {
+        return this.findPath(
+          sx,
+          sy,
+          Config.CENTER_X,
+          Config.CENTER_Y,
+          rooms,
+          actor,
+          isMonster,
+          avoidThreat,
+        );
+      }
       const toGate = this.findPath(
         sx,
         sy,
@@ -230,9 +348,9 @@ export class GridNav {
       return this.buildForestToForestPath(sx, sy, tx, ty);
     }
 
-    // 2. Returning from 3-sided Forest into the Mansion via best Forest Gate
+    // 2. Returning from 3-sided Forest into the Mansion via best unlocked Forest Gate
     if (startInForest && !goalInForest) {
-      const gate = pickBestTransitionGate(sx, sy, tx, ty, avoidThreat);
+      const gate = this.pickUnlockedTransitionGate(sx, sy, tx, ty, avoidThreat);
       const approach = this.buildForestToForestPath(sx, sy, gate.outsideX, gate.outsideY);
       const innerPath = this.findMansionPath(
         gate.insideX,
@@ -246,9 +364,9 @@ export class GridNav {
       return [...approach, { x: gate.insideX, y: gate.insideY }, ...innerPath];
     }
 
-    // 3. Heading from Mansion out into any wing of the 3-sided Forest via best Forest Gate
+    // 3. Heading from Mansion out into any unlocked wing of the 3-sided Forest
     if (!startInForest && goalInForest) {
-      const gate = pickBestTransitionGate(sx, sy, tx, ty, avoidThreat);
+      const gate = this.pickUnlockedTransitionGate(sx, sy, tx, ty, avoidThreat);
       const toGate = this.findMansionPath(
         sx,
         sy,
@@ -486,6 +604,12 @@ export class GridNav {
       if ((x < 0 || x > Config.WORLD_W) && y > Config.WOODS_FLANK_MAX_Y - r) {
         return false;
       }
+      if (!this.isWestGateUnlocked() && x < 0 && y > -r) {
+        return false;
+      }
+      if (!this.isEastGateUnlocked() && x > Config.WORLD_W && y > -r) {
+        return false;
+      }
       for (let i = 0; i < this.woodsTrees.length; i++) {
         const tree = this.woodsTrees[i];
         const dx = x - tree.x;
@@ -493,6 +617,9 @@ export class GridNav {
         const minD = r + tree.r - 0.5;
         if (dx * dx + dy * dy < minD * minD) return false;
       }
+    }
+    if (!this.isHellZoneUnlocked() && y > Config.WORLD_H - this.tile - r) {
+      return false;
     }
     return true;
   }
@@ -651,6 +778,13 @@ export class GridNav {
         if ((ent.x < 0 || ent.x > Config.WORLD_W) && ent.y > Config.WOODS_FLANK_MAX_Y - r) {
           ent.y = Config.WOODS_FLANK_MAX_Y - r;
         }
+        // Seal locked West (Lv.6) & East (Lv.10) forest wings against outer-corner wraparound
+        if (!this.isWestGateUnlocked() && ent.x < 0 && ent.y > -r) {
+          ent.y = -r;
+        }
+        if (!this.isEastGateUnlocked() && ent.x > Config.WORLD_W && ent.y > -r) {
+          ent.y = -r;
+        }
 
         // Smooth circular anti-stuck collision against stylized forest trees across all 3 wings
         for (let i = 0; i < this.woodsTrees.length; i++) {
@@ -670,6 +804,17 @@ export class GridNav {
             }
           }
         }
+      }
+
+      // 3. Hard-seal Southern Hell Zone Gate when Account Lv < 10
+      if (
+        !this.isHellZoneUnlocked() &&
+        ent.x > -r &&
+        ent.x < Config.WORLD_W + r &&
+        ent.y > Config.WORLD_H - this.tile - r &&
+        ent.y < Config.WORLD_H + r
+      ) {
+        ent.y = Config.WORLD_H - this.tile - r;
       }
     }
   }

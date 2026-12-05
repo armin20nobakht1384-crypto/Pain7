@@ -116,59 +116,59 @@ export const Config = {
   START_CASH: 45,
   BEDS: [
     { inc: 4, cost: 0 },
-    { inc: 7, cost: 25 },
-    { inc: 12, cost: 60 },
-    { inc: 20, cost: 130 },
-    { inc: 34, cost: 260 },
-    { inc: 58, cost: 500 },
+    { inc: 6, cost: 25 },
+    { inc: 10, cost: 60 },
+    { inc: 15, cost: 130 },
+    { inc: 22, cost: 260 },
+    { inc: 32, cost: 500 },
   ],
   DOORS: [
-    { hp: 220, cost: 0, name: 'Wooden Door' },
-    { hp: 420, cost: 20, name: 'Iron-Bound Door' },
-    { hp: 720, cost: 50, name: 'Steel Door' },
-    { hp: 1150, cost: 110, name: 'Blast Vault' },
-    { hp: 1650, cost: 220, name: 'Cyber Vault' },
-    { hp: 2350, cost: 420, name: 'Omega Vault' },
+    { hp: 220, cost: 0, emeraldCost: 0, name: 'Wooden Door' },
+    { hp: 420, cost: 20, emeraldCost: 0, name: 'Iron-Bound Door' },
+    { hp: 720, cost: 50, emeraldCost: 0, name: 'Steel Door' },
+    { hp: 1150, cost: 110, emeraldCost: 0, name: 'Blast Vault' },
+    { hp: 1650, cost: 220, emeraldCost: 1, name: 'Cyber Vault' },
+    { hp: 2350, cost: 420, emeraldCost: 2, name: 'Omega Vault' },
   ],
   PRINTERS: [
-    { inc: 3, cost: 35, name: 'Money Printer' },
-    { inc: 7, cost: 50, name: 'Fast Printer' },
-    { inc: 14, cost: 95, name: 'Turbo Press' },
-    { inc: 26, cost: 190, name: 'Gold Mint' },
-    { inc: 45, cost: 360, name: 'Mega Mint' },
+    { inc: 3, cost: 35, emeraldCost: 0, name: 'Money Printer' },
+    { inc: 7, cost: 50, emeraldCost: 0, name: 'Fast Printer' },
+    { inc: 14, cost: 95, emeraldCost: 0, name: 'Turbo Press' },
+    { inc: 26, cost: 190, emeraldCost: 1, name: 'Gold Mint' },
+    { inc: 45, cost: 360, emeraldCost: 2, name: 'Mega Mint' },
   ],
   TURRETS: [
-    { dps: 14, cd: 0.42, rng: 250, cost: 45, name: 'Auto Turret', laser: false },
-    { dps: 22, cd: 0.36, rng: 270, cost: 65, name: 'Heavy Turret', laser: false },
-    { dps: 35, cd: 0.3, rng: 290, cost: 125, name: 'Twin Laser', laser: true },
-    { dps: 52, cd: 0.26, rng: 310, cost: 240, name: 'Plasma Twin', laser: true },
-    { dps: 78, cd: 0.22, rng: 330, cost: 450, name: 'Omega Laser', laser: true },
+    { dps: 14, cd: 0.42, rng: 250, cost: 45, emeraldCost: 0, name: 'Auto Turret', laser: false },
+    { dps: 22, cd: 0.36, rng: 270, cost: 65, emeraldCost: 0, name: 'Heavy Turret', laser: false },
+    { dps: 35, cd: 0.3, rng: 290, cost: 125, emeraldCost: 0, name: 'Twin Laser', laser: true },
+    { dps: 52, cd: 0.26, rng: 310, cost: 240, emeraldCost: 1, name: 'Plasma Twin', laser: true },
+    { dps: 78, cd: 0.22, rng: 330, cost: 450, emeraldCost: 2, name: 'Omega Laser', laser: true },
   ],
   FROST_COILS: [
-    { slow: 0.35, dur: 2.5, dps: 4, cd: 0.72, rng: 255, cost: 65, name: 'Frost Coil' },
-    { slow: 0.42, dur: 2.8, dps: 7, cd: 0.64, rng: 275, cost: 95, name: 'Cryo Spire' },
-    { slow: 0.47, dur: 3.0, dps: 11, cd: 0.56, rng: 295, cost: 165, name: 'Glacier Pylon' },
-    { slow: 0.5, dur: 3.2, dps: 16, cd: 0.5, rng: 315, cost: 280, name: 'Absolute Zero' },
+    { slow: 0.35, dur: 2.5, dps: 4, cd: 0.72, rng: 255, cost: 65, emeraldCost: 0, name: 'Frost Coil' },
+    { slow: 0.42, dur: 2.8, dps: 7, cd: 0.64, rng: 275, cost: 95, emeraldCost: 0, name: 'Cryo Spire' },
+    { slow: 0.47, dur: 3.0, dps: 11, cd: 0.56, rng: 295, cost: 165, emeraldCost: 0, name: 'Glacier Pylon' },
+    { slow: 0.5, dur: 3.2, dps: 16, cd: 0.5, rng: 315, cost: 280, emeraldCost: 1, name: 'Absolute Zero' },
   ],
   REPAIR_DRONES: [
-    { hps: 12, cost: 75, name: 'Repair Drone' },
-    { hps: 20, cost: 110, name: 'Med-Bot Mk2' },
-    { hps: 32, cost: 185, name: 'Aegis Drone' },
-    { hps: 48, cost: 310, name: 'Nano Swarm' },
+    { hps: 12, cost: 75, emeraldCost: 0, name: 'Repair Drone' },
+    { hps: 20, cost: 110, emeraldCost: 0, name: 'Med-Bot Mk2' },
+    { hps: 32, cost: 185, emeraldCost: 0, name: 'Aegis Drone' },
+    { hps: 48, cost: 310, emeraldCost: 1, name: 'Nano Swarm' },
   ],
   OVERCLOCK_NODES: [
-    { boost: 0.35, cost: 90, name: 'Overclock Node' },
-    { boost: 0.55, cost: 135, name: 'Hyper Node' },
-    { boost: 0.75, cost: 220, name: 'Quantum Core' },
+    { boost: 0.35, cost: 90, emeraldCost: 0, name: 'Overclock Node' },
+    { boost: 0.55, cost: 135, emeraldCost: 0, name: 'Hyper Node' },
+    { boost: 0.75, cost: 220, emeraldCost: 0, name: 'Quantum Core' },
   ],
   SELL_REFUND_RATIO: 0.7,
   FROST_MAX_SLOW: 0.35,
   GUNS: [
-    { dmg: 0, cost: 0 },
-    { dmg: 28, cost: 35 },
-    { dmg: 40, cost: 80 },
-    { dmg: 56, cost: 160 },
-    { dmg: 76, cost: 300 },
+    { dmg: 0, cost: 0, emeraldCost: 0 },
+    { dmg: 28, cost: 35, emeraldCost: 0 },
+    { dmg: 40, cost: 80, emeraldCost: 0 },
+    { dmg: 56, cost: 160, emeraldCost: 1 },
+    { dmg: 76, cost: 300, emeraldCost: 2 },
   ],
   MONSTERS: [
     { hp: 520, dmg: 20, atkCd: 1.18, spd: 136, xp: 160 },
@@ -177,12 +177,12 @@ export const Config = {
     { hp: 2000, dmg: 75, atkCd: 0.88, spd: 160, xp: 420 },
     { hp: 2750, dmg: 102, atkCd: 0.82, spd: 168, xp: 9999 },
   ],
-  MONSTER_DOOR_XP: 13, // Rewarding XP per door hit
-  MONSTER_NIGHT_PASSIVE_XP_PER_SEC: 4.5, // Steady NIGHT Threat XP -> LV.2 late N1/early N2, LV.3 N2/N3, LV.4 late game
+  MONSTER_DOOR_XP: 8, // Measured XP per door hit
+  MONSTER_NIGHT_PASSIVE_XP_PER_SEC: 2.2, // Capped NIGHT Threat XP -> ~Lv.3-4 late game at Account Lv.1
   MONSTER_KILL_XP: 45,
-  MONSTER_BOT_KILL_XP: 155, // Major XP surge when Monster eliminates a Survivor bot
+  MONSTER_BOT_KILL_XP: 95, // Controlled XP surge when Monster eliminates a Survivor bot
   MONSTER_BOT_KILL_DMG_BONUS_PCT: 0.14, // +14% permanent attack growth per Survivor kill
-  MONSTER_BOT_KILL_HP_BONUS_PCT: 0.10, // +10% permanent max HP growth per Survivor kill
+  MONSTER_BOT_KILL_HP_BONUS_PCT: 0.05, // +5% permanent max HP growth per Survivor kill
   MONSTER_BOT_KILL_HEAL_PCT: 0.12, // Modest +12% bloodlust heal on kill (never full heal)
   BOT_MONSTER_DMG_MULT: 0.30, // Strong bot-vs-boss damage mitigation so bot turrets repel, never melt Monster off-screen
   BOT_MONSTER_NONLETHAL_FLOOR_PCT: 0.36, // Bot damage can NEVER drop AI Monster below 36% HP (Human Player is always decisive killer)
@@ -201,7 +201,7 @@ export const Config = {
   SHOTGUN_DOOR_AUTO_RANGE: 135,
   SHOTGUN_DOOR_MANUAL_RANGE: 235,
   SKILLS: {
-    roar: { cd: 14, r: 300, stun: 5.0 },
+    roar: { cd: 36, r: 300, stun: 3.2 },
     frenzy: { cd: 16, dur: 5.0 },
     dash: { cd: 12, dur: 0.45, heal: 0.06 },
   },

@@ -61,7 +61,7 @@ test('Pillar 1: Player-Level Monster Scaling (Lv.1-4 killable -> Lv.5-10 ramp ->
 });
 
 test('Pillar 1b: Hell Zone healing is visibly gradual, capped per visit, and enforces mandatory cooldown', () => {
-  const restore = setProfileLevel(1);
+  const restore = setProfileLevel(10);
   try {
     const engine = new GameEngine(new NullAudio(), new GridNav());
     engine.startMatch('survivor', GameEngine.buildRoster('survivor'));
@@ -259,7 +259,7 @@ test('Pillar 3: True Vision Cone LOS (walls & forest trees block sight), last-se
 });
 
 test('Pillar 4: Wounded Escape limp, crimson blood trail, and one-time HP Threshold Cash/Emerald spoils', () => {
-  const restore = setProfileLevel(1);
+  const restore = setProfileLevel(10);
   try {
     const nav = new GridNav();
     const engine = new GameEngine(new NullAudio(), nav);

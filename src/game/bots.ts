@@ -6,11 +6,12 @@ import {
 } from './aiDirector';
 import { GridNav } from './nav';
 import {
+  FOREST_GATES,
   estimateForestTravelDist,
   getForestWing,
-  getNearestForestGate,
   isPointInForest,
   pickBestTransitionGate,
+  type ForestGateDef,
   type ForestWing,
 } from './worldGeometry';
 import type {
@@ -39,6 +40,20 @@ export function shouldRetargetDoor(engagedHp: number, currentHp: number, maxHp: 
   return engagedHp - currentHp > maxHp * Config.MONSTER_RETARGET_DMG_PCT;
 }
 
+export function isAlignedInFrontOfDoor(
+  rm: Room,
+  x: number,
+  y: number,
+  radius: number,
+): boolean {
+  const exteriorSide =
+    rm.side === 'left' ? x >= rm.door.x + 12 : x <= rm.door.x - 12;
+  if (!exteriorSide) return false;
+  if (Math.abs(y - rm.door.y) > 20) return false;
+  if (Math.abs(x - rm.door.outX) > radius + 16) return false;
+  return true;
+}
+
 interface BotForestCrateView {
   id: number;
   x: number;
@@ -62,6 +77,7 @@ interface BotForestPickupView {
 }
 
 interface BotExtendedWorldView extends WorldView {
+  matchAccountLevel?: number;
   forestCrates?: BotForestCrateView[];
   forestPickups?: BotForestPickupView[];
   monsterScaling?: {
@@ -383,11 +399,78 @@ export class BotController implements IActorController {
    * to physically traverse from its current world position through the nearest Forest Gate
    * and all the way onto its room's Bed, plus a personality-tuned safety cushion.
    */
+  private isWingUnlocked(wing: ForestWing | null, accountLevel: number): boolean {
+    if (wing === 'west') return accountLevel >= 6;
+    if (wing === 'east') return accountLevel >= 10;
+    return wing === 'north';
+  }
+
+  private getNearestUnlockedGate(x: number, y: number, accountLevel: number): ForestGateDef {
+    let best = FOREST_GATES[0];
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < FOREST_GATES.length; i++) {
+      const g = FOREST_GATES[i];
+      if (!this.isWingUnlocked(g.id, accountLevel)) continue;
+      const d = Math.hypot(g.x - x, g.y - y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = g;
+      }
+    }
+    return best;
+  }
+
+  private pickBestUnlockedGate(
+    sx: number,
+    sy: number,
+    tx: number,
+    ty: number,
+    accountLevel: number,
+    avoidThreat?: { x: number; y: number; weight?: number },
+  ): ForestGateDef {
+    if (accountLevel >= 10) {
+      return pickBestTransitionGate(sx, sy, tx, ty, avoidThreat);
+    }
+    const startInForest = isPointInForest(sx, sy);
+    const goalInForest = isPointInForest(tx, ty);
+    let best = FOREST_GATES[0];
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < FOREST_GATES.length; i++) {
+      const g = FOREST_GATES[i];
+      if (!this.isWingUnlocked(g.id, accountLevel)) continue;
+      const leg1 = startInForest
+        ? estimateForestTravelDist(sx, sy, g.outsideX, g.outsideY)
+        : Math.hypot(g.insideX - sx, g.insideY - sy);
+      const leg2 = goalInForest
+        ? estimateForestTravelDist(g.outsideX, g.outsideY, tx, ty)
+        : Math.hypot(tx - g.insideX, ty - g.insideY);
+      let score = leg1 + leg2;
+      if (avoidThreat) {
+        const threatDistToGate = Math.hypot(g.x - avoidThreat.x, g.y - avoidThreat.y);
+        const weight = avoidThreat.weight ?? 420;
+        if (threatDistToGate < 260) {
+          score += ((260 - threatDistToGate) / 260) * weight;
+        }
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        best = g;
+      }
+    }
+    return best;
+  }
+
   private computeRetreatLeadSec(s: Survivor, r: Room, personality: BotPersonality): number {
     const speed = Math.max(105, s.speed || 138);
     let travelDist: number;
     if (isPointInForest(s.x, s.y)) {
-      const gate = pickBestTransitionGate(s.x, s.y, r.bed.x, r.bed.y);
+      const gate = this.pickBestUnlockedGate(
+        s.x,
+        s.y,
+        r.bed.x,
+        r.bed.y,
+        this.nav.getAccountLevel(),
+      );
       travelDist =
         estimateForestTravelDist(s.x, s.y, gate.outsideX, gate.outsideY) +
         Math.hypot(r.bed.x - gate.insideX, r.bed.y - gate.insideY) +
@@ -490,11 +573,14 @@ export class BotController implements IActorController {
     | { kind: 'pickup'; x: number; y: number }
     | { kind: 'crate'; crate: BotForestCrateView }
     | null {
+    const accLv = world.matchAccountLevel ?? this.nav.getAccountLevel();
     const monsterAlive = Boolean(monster && monster.hp > 0);
-    const homeGate = getNearestForestGate(r.door.outX, r.door.outY);
+    const homeGate = this.getNearestUnlockedGate(r.door.outX, r.door.outY, accLv);
     const maxSafeDepthFromGate = world.phase === 'PREP' ? 230 : 340;
 
     const isSafeFromMonster = (px: number, py: number): boolean => {
+      const wing = getForestWing(px, py);
+      if (wing !== null && !this.isWingUnlocked(wing, accLv)) return false;
       if (!monsterAlive || !monster || world.phase === 'PREP') return true;
       return Math.hypot(px - monster.x, py - monster.y) > 240;
     };
@@ -542,9 +628,12 @@ export class BotController implements IActorController {
       }
     }
 
-    // 3. Locate a nearby unbroken Wooden or Silver Forest Crate (preferring the wing nearest our home gate!)
-    const preferredWings: readonly ForestWing[] = [homeGate.id, 'north', 'west', 'east'];
-    const preferredWing = preferredWings[botIdx === 0 ? 0 : (botIdx % 3) + 1] ?? homeGate.id;
+    // 3. Locate a nearby unbroken Wooden or Silver Forest Crate (preferring unlocked wings)
+    const unlockedWingPool: ForestWing[] = [homeGate.id, 'north'];
+    if (accLv >= 6) unlockedWingPool.push('west');
+    if (accLv >= 10) unlockedWingPool.push('east');
+    const preferredWing =
+      unlockedWingPool[botIdx === 0 ? 0 : botIdx % unlockedWingPool.length] ?? homeGate.id;
     const crates = world.forestCrates;
     if (crates && crates.length > 0) {
       let bestCrate: BotForestCrateView | null = null;
@@ -1007,11 +1096,19 @@ export class BotController implements IActorController {
         ? { x: m.x, y: m.y, weight: 520 }
         : undefined;
 
+    const accLv = world.matchAccountLevel ?? this.nav.getAccountLevel();
     if (mem.survivalPhase === 'RETREAT_HOME') {
       // Never pause/freeze in place when retreating!
       if (inForest && monsterAlive && m && distToMonster < 215 && world.phase !== 'PREP') {
-        // Smart Outdoor Evasion: kite toward safest Forest Gate OR closer Warding Shrine while curving away from Monster
-        const safeGate = pickBestTransitionGate(s.x, s.y, r.bed.x, r.bed.y, threatAvoid);
+        // Smart Outdoor Evasion: kite toward safest unlocked Forest Gate OR closer Warding Shrine while curving away from Monster
+        const safeGate = this.pickBestUnlockedGate(
+          s.x,
+          s.y,
+          r.bed.x,
+          r.bed.y,
+          accLv,
+          threatAvoid,
+        );
         let anchorX = safeGate.outsideX;
         let anchorY = safeGate.outsideY;
         const gateDist = Math.hypot(anchorX - s.x, anchorY - s.y);
@@ -1060,8 +1157,7 @@ export class BotController implements IActorController {
           this.applySmoothSteer(s, mem, this.steerScratch.x, this.steerScratch.y, dt, dispatch, true);
         }
       } else {
-        // Clean, unstoppable A* + Gate retreat all the way through the safest Forest Gate into own room onto Bed!
-        // (Does NOT dispatch walkToRoom — avoids moveVec/s.path cancellation bugs!)
+        // Clean, unstoppable A* + Gate retreat all the way through the safest unlocked Forest Gate into own room onto Bed!
         this.steerSurvivorToPoint(s, mem, r.bed.x, r.bed.y, dt, world, dispatch, threatAvoid, true);
       }
     } else if (mem.survivalPhase === 'FOREST_LOOT' && objective) {
@@ -1076,7 +1172,7 @@ export class BotController implements IActorController {
         const fc = objective.crate;
         const dCrate = Math.hypot(fc.x - s.x, fc.y - s.y);
         if (!inForest || dCrate > 115) {
-          const gate = getNearestForestGate(fc.x, fc.y);
+          const gate = this.getNearestUnlockedGate(fc.x, fc.y, accLv);
           const toGateDx = gate.outsideX - fc.x;
           const toGateDy = gate.outsideY - fc.y;
           const toGateD = Math.max(1, Math.hypot(toGateDx, toGateDy));
@@ -1558,7 +1654,38 @@ export class BotController implements IActorController {
     // =========================================================================
     // 1. STRICT HELL ZONE RETREAT RULE (Only when genuinely wounded <30% HP!)
     //    Never retreats on light chip damage. Brief & hard-capped so it cannot stall.
+    //    When Hell Zone is locked (Account Lv < 10), falls back safely to the Mansion's
+    //    Center Summoning Circle instead of walking into the locked Hell Gate.
     // =========================================================================
+    const accLv = world.matchAccountLevel ?? this.nav.getAccountLevel();
+    const hellUnlocked = accLv >= 10;
+    const retreatTargetX = hellUnlocked ? HELL_ZONE_HEAL_X : Config.CENTER_X;
+    const retreatTargetY = hellUnlocked ? HELL_ZONE_HEAL_Y : Config.CENTER_Y;
+    const isWaypointUnlocked = (wp: DirectorPatrolWaypoint): boolean => {
+      if (wp.region === 'WEST_FOREST' && accLv < 6) return false;
+      if (wp.region === 'EAST_FOREST' && accLv < 10) return false;
+      return true;
+    };
+    const selectUnlockedPatrolWp = (): DirectorPatrolWaypoint => {
+      const candidate = this.director.selectBiasedPatrolWaypoint(
+        m.x,
+        m.y,
+        this.monsterPatrolWp.id,
+      );
+      if (isWaypointUnlocked(candidate)) return candidate;
+      const unlockedWps = DIRECTOR_PATROL_WAYPOINTS.filter(
+        (wp) => wp.id !== this.monsterPatrolWp.id && isWaypointUnlocked(wp),
+      );
+      if (unlockedWps.length > 0) {
+        return unlockedWps[Math.floor(this.rng() * unlockedWps.length)] ?? unlockedWps[0];
+      }
+      return DIRECTOR_PATROL_WAYPOINTS[0];
+    };
+    if (!isWaypointUnlocked(this.monsterPatrolWp)) {
+      this.monsterPatrolWp = selectUnlockedPatrolWp();
+      this.monsterPath = [];
+    }
+
     const hellCanHeal = world.hellZone
       ? world.hellZone.canMonsterHealInHellZone()
       : (m.hellHealCooldownT ?? 0) <= 0;
@@ -1581,7 +1708,10 @@ export class BotController implements IActorController {
       this.director.notifyMonsterWoundedRetreat();
     } else if (this.monsterRetreat) {
       this.monsterHellRetreatElapsedT += dt;
-      if (m.y >= Config.WORLD_H) {
+      const inRetreatShelter = hellUnlocked
+        ? m.y >= Config.WORLD_H
+        : Math.hypot(m.x - Config.CENTER_X, m.y - Config.CENTER_Y) <= Config.CIRCLE_R + 12;
+      if (inRetreatShelter) {
         this.monsterHellStayT += dt;
       }
       // Strictly capped exit: leave as soon as heal finishes/locks, HP >= 56%, stay cap, or trip cap hits
@@ -1596,16 +1726,12 @@ export class BotController implements IActorController {
         this.monsterHellStayT = 0;
         this.monsterPath = [];
         world.hellZone?.lockMonsterHealCooldown?.();
-        this.monsterPatrolWp = this.director.selectBiasedPatrolWaypoint(
-          m.x,
-          m.y,
-          this.monsterPatrolWp.id,
-        );
+        this.monsterPatrolWp = selectUnlockedPatrolWp();
         this.monsterPatrolLegT = 1.8;
       }
     }
 
-    // DAY Phase: retreat underground into the bottom Hell Zone (sheltered from sunlight burn)
+    // DAY Phase: retreat underground into the bottom Hell Zone (or Center Summoning Circle if Hell Zone < Lv.10)
     if (world.phase === 'DAY') {
       if (this.monsterRetreat) {
         world.hellZone?.lockMonsterHealCooldown?.();
@@ -1618,9 +1744,11 @@ export class BotController implements IActorController {
       this.monsterHellRetreatElapsedT = 0;
       this.monsterHellStayT = 0;
       this.monsterWasDetourActive = false;
-      const inHellShelter = m.y >= Config.WORLD_H + 55;
-      if (!inHellShelter && Math.hypot(m.x - HELL_ZONE_HEAL_X, m.y - HELL_ZONE_HEAL_Y) > 28) {
-        follow(HELL_ZONE_HEAL_X, HELL_ZONE_HEAL_Y);
+      const inDayShelter = hellUnlocked
+        ? m.y >= Config.WORLD_H + 55
+        : Math.hypot(m.x - Config.CENTER_X, m.y - Config.CENTER_Y) <= 28;
+      if (!inDayShelter && Math.hypot(m.x - retreatTargetX, m.y - retreatTargetY) > 28) {
+        follow(retreatTargetX, retreatTargetY);
       } else {
         dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
       }
@@ -1628,16 +1756,16 @@ export class BotController implements IActorController {
       return;
     }
 
-    // Active Wounded Escape (<30% HP): limp down toward bottom Hell Zone for a brief, capped heal stop
+    // Active Wounded Escape (<30% HP): limp down toward bottom Hell Zone (or Center Circle if < Lv.10)
     if (this.monsterRetreat) {
       this.monsterAwareness = 'PATROL';
       this.monsterChaseTargetId = null;
       this.monsterInvestigateTimer = 0;
-      const distToHealSpot = Math.hypot(m.x - HELL_ZONE_HEAL_X, m.y - HELL_ZONE_HEAL_Y);
+      const distToHealSpot = Math.hypot(m.x - retreatTargetX, m.y - retreatTargetY);
       if (distToHealSpot > 28) {
-        follow(HELL_ZONE_HEAL_X, HELL_ZONE_HEAL_Y);
+        follow(retreatTargetX, retreatTargetY);
       } else {
-        // Inside Hell Zone sanctuary — stand still briefly to recover up to cap (players can still interrupt!)
+        // Inside sanctuary — stand still briefly to recover up to cap (players can still interrupt!)
         dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
         this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, -Math.PI * 0.5, 3.0 * dt);
       }
@@ -1811,11 +1939,7 @@ export class BotController implements IActorController {
       this.monsterAwareness = 'PATROL';
       this.monsterInvestigateSearching = false;
       this.monsterPath = [];
-      this.monsterPatrolWp = this.director.selectBiasedPatrolWaypoint(
-        m.x,
-        m.y,
-        this.monsterPatrolWp.id,
-      );
+      this.monsterPatrolWp = selectUnlockedPatrolWp();
       this.monsterPatrolLegT = 2.8;
     }
 
@@ -1845,11 +1969,7 @@ export class BotController implements IActorController {
     };
 
     const advanceBiasedPatrolWaypoint = () => {
-      this.monsterPatrolWp = this.director.selectBiasedPatrolWaypoint(
-        m.x,
-        m.y,
-        this.monsterPatrolWp.id,
-      );
+      this.monsterPatrolWp = selectUnlockedPatrolWp();
       this.monsterPath = [];
     };
 
@@ -2004,7 +2124,7 @@ export class BotController implements IActorController {
           (!directive.aiDetourActive || isAiRoom) &&
           this.monsterDoorSiegeT < maxSiegeWindow + 3.0
         ) {
-          if (m.skills.roar.cd <= 0) {
+          if (m.skills.roar.cd <= 0 && this.monsterDoorSiegeT >= 2.8) {
             dispatch(m.id, { type: 'useSkill', skill: 'roar' });
           }
           this.monsterEngagedHp = m.hp;
@@ -2021,7 +2141,7 @@ export class BotController implements IActorController {
             emitAwareness(false);
             return;
           }
-          if (m.skills.roar.cd <= 0) {
+          if (m.skills.roar.cd <= 0 && this.monsterDoorSiegeT >= 2.8) {
             dispatch(m.id, { type: 'useSkill', skill: 'roar' });
             this.monsterEngagedHp = m.hp;
           } else {
@@ -2157,12 +2277,17 @@ export class BotController implements IActorController {
           breakOffCurrentRoom(false, false);
         }
       } else {
-        const doorDx = Math.max(0, Math.abs(m.x - r.door.x) - Config.TILE * 0.5);
-        const doorDy = Math.max(0, Math.abs(m.y - r.door.y) - Config.TILE);
-        const doorBoxDist = Math.hypot(doorDx, doorDy);
-        if (doorBoxDist > m.radius + 32) {
+        if (!isAlignedInFrontOfDoor(r, m.x, m.y, m.radius)) {
           this.monsterEngagedHp = m.hp;
-          follow(r.door.outX, r.door.outY);
+          if (
+            Math.hypot(r.door.outX - m.x, r.door.outY - m.y) <= 64 &&
+            this.nav.hasLineOfSight(m.x, m.y, r.door.outX, r.door.outY, world.rooms)
+          ) {
+            this.monsterPath = [];
+            steerDirect(r.door.outX, r.door.outY);
+          } else {
+            follow(r.door.outX, r.door.outY);
+          }
         } else {
           // Latch engaged HP when Monster actually arrives in door-siege range
           if (this.monsterDoorSiegeT === 0) {
@@ -2173,11 +2298,18 @@ export class BotController implements IActorController {
           this.monsterDoorSiegeT += dt;
           const doorAng = Math.atan2(r.door.y - m.y, r.door.x - m.x);
           this.monsterVisionAngle = turnAngleToward(this.monsterVisionAngle, doorAng, 6.0 * dt);
-          dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
+          if (
+            m.atkPhase === 'idle' &&
+            (Math.abs(r.door.outX - m.x) > 10 || Math.abs(r.door.outY - m.y) > 10)
+          ) {
+            steerDirect(r.door.outX, r.door.outY, true);
+          } else {
+            dispatch(m.id, { type: 'moveVec', dx: 0, dy: 0 });
+          }
           const owner = getRoomOwner(r);
           const isAiDoor = Boolean(owner && !owner.isPlayer);
           // Use Roar to temporarily disable room turrets & Frenzy to punch through doors (including lagging AI doors!)
-          if (m.skills.roar.cd <= 0 && this.monsterDoorSiegeT >= 1.2) {
+          if (m.skills.roar.cd <= 0 && this.monsterDoorSiegeT >= 2.8) {
             let hasTurret = false;
             for (let si = 0; si < r.slots.length; si++) {
               if (r.slots[si].building?.kind === 'turret') {

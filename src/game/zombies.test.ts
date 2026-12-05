@@ -21,6 +21,7 @@ function createTestEngine(accountLevel = 1) {
   engine.startMatch('survivor', GameEngine.buildRoster('survivor'));
   if (accountLevel !== 1) {
     engine.matchAccountLevel = accountLevel;
+    nav.setAccountLevel(accountLevel);
     engine.zombies = [];
     engine.spawnWoodsWave();
   }
@@ -42,16 +43,22 @@ test('Account Level Scaling (Lv.1-30) & Non-Pushover Survivability', () => {
   assert.ok(s15.spdMult > s1.spdMult && s30.spdMult > s15.spdMult, 'Speed multiplier must scale smoothly from Lv.1 to Lv.30');
   assert.equal(s30.accountLevel, 30);
 
-  // Ambient forest zombies at Lv.1 vs Lv.30 (mixed widely-spaced Stalkers & Brutes)
+  // Ambient forest zombies at Lv.1 (North Wing only) vs Lv.10/Lv.30 (all 3 wings unlocked)
   const engLv1 = createTestEngine(1);
+  const engLv10 = createTestEngine(10);
   const engLv30 = createTestEngine(30);
   const lv1Alive = engLv1.zombies.filter((z) => z.alive);
   const lv1Stalkers = lv1Alive.filter((z) => z.archetype === 'stalker');
   const lv1Brutes = lv1Alive.filter((z) => z.archetype === 'brute');
+  const lv10Stalkers = engLv10.zombies.filter((z) => z.alive && z.archetype === 'stalker');
+  const lv10Brutes = engLv10.zombies.filter((z) => z.alive && z.archetype === 'brute');
   const lv30Stalkers = engLv30.zombies.filter((z) => z.alive && z.archetype === 'stalker');
 
-  assert.ok(lv1Stalkers.length >= 4, 'Ambient forest must populate sight-based Stalkers');
-  assert.ok(lv1Brutes.length >= 2, 'Ambient forest must populate blind sound-based Brutes');
+  assert.ok(lv1Stalkers.length >= 2, 'Lv.1 North Wing must populate sight-based Stalkers');
+  assert.ok(lv1Brutes.length >= 1, 'Lv.1 North Wing must populate blind sound-based Brutes');
+  assert.ok(lv1Alive.every((z) => z.y < 0), 'Lv.1 ambient zombies must spawn only in unlocked North Wing');
+  assert.ok(lv10Stalkers.length >= 4, 'Lv.10+ multi-wing forest must populate >=4 sight-based Stalkers');
+  assert.ok(lv10Brutes.length >= 2, 'Lv.10+ multi-wing forest must populate >=2 blind sound-based Brutes');
 
   // Verify wide spawn spacing so looting a single crate never triggers a clustered 4-zombie dogpile
   for (let i = 0; i < lv1Alive.length; i++) {
@@ -81,6 +88,7 @@ test('Asymmetric Senses: Stalker is DEAF (Sight-Only LOS Cone), Brute is BLIND (
   engine.phase = 'DAY';
   engine.phaseTimer = 25;
   engine.zombies = [];
+  engine.forestCrates = [];
   engine.raidZombies.clear();
   engine.spawnWoodsWave();
 
@@ -337,3 +345,106 @@ test('Director Pressure Peak Coordinates Heavy Night Zombie Waves', () => {
   assert.ok(peakBrutes.length >= 1, 'Director Peak wave must deploy Brute door-breachers');
   assert.ok(peakStalkers.length >= 1, 'Director Peak wave must deploy Stalker flankers');
 });
+
+test('Indoor Mansion Corridors: Raid Stalkers spot exposed players in cone & Raid Brutes hear corridor ripples', () => {
+  const engine = createTestEngine(4);
+  const player = engine.getPlayerSurvivor()!;
+  const bot = engine.survivors.find((s) => !s.isPlayer)!;
+  const pRm = engine.rooms[0];
+  const botRm = engine.rooms[5];
+
+  pRm.ownerId = player.id;
+  player.roomId = pRm.id;
+  botRm.ownerId = bot.id;
+  bot.roomId = botRm.id;
+  bot.x = botRm.bed.x;
+  bot.y = botRm.bed.y;
+
+  engine.phase = 'NIGHT';
+  engine.phaseTimer = 45;
+  engine.zombies = [];
+  engine.raidZombies.clear();
+  engine.noiseRipples = [];
+  engine.triggerDirectorPeakZombieWave(2);
+
+  const raidStalker = engine.zombies.find((z) => z.alive && z.archetype === 'stalker')!;
+  const raidBrute = engine.zombies.find((z) => z.alive && z.archetype === 'brute')!;
+  assert.ok(raidStalker && raidBrute, 'Director Peak wave must provide both Raid Stalker and Raid Brute');
+
+  // Retarget both raiders to Room 5 far south so passive door-marching heads away from North/Center
+  const stalkerMeta = engine.raidZombies.get(raidStalker.id)!;
+  const bruteMeta = engine.raidZombies.get(raidBrute.id)!;
+  stalkerMeta.targetRoomId = botRm.id;
+  stalkerMeta.path = [];
+  bruteMeta.targetRoomId = botRm.id;
+  bruteMeta.path = [];
+
+  // 1. Indoor Raid Stalker = DEAF to corridor ripples, SIGHT-ONLY in corridor vision cone
+  engine.zombies = [raidStalker];
+  raidStalker.x = Config.CENTER_X;
+  raidStalker.y = 380;
+  raidStalker.aimAngle = Math.PI * 0.5; // Looking South down central corridor
+  raidStalker.facing = 1;
+  raidStalker.ambushActive = false;
+
+  // Exposed player stands NORTH (behind South-looking Stalker) and emits a loud Sound Ripple
+  player.x = Config.CENTER_X;
+  player.y = 260;
+  engine.emitNoiseRipple(Config.CENTER_X, 275, 280, '#fde047', player.id);
+  for (let i = 0; i < 6; i++) engine.update(0.05);
+  assert.equal(raidStalker.ambushActive, false, 'Indoor Raid Stalker must ignore Sound Ripples behind it (DEAF)');
+
+  // Now move exposed player SOUTH into Stalker's forward corridor vision cone (105px ahead, unobstructed LOS)
+  engine.noiseRipples = [];
+  raidStalker.x = Config.CENTER_X;
+  raidStalker.y = 380;
+  raidStalker.aimAngle = Math.PI * 0.5;
+  player.x = Config.CENTER_X;
+  player.y = 485;
+  for (let i = 0; i < 6; i++) engine.update(0.05);
+  assert.equal(raidStalker.ambushActive, true, 'Indoor Raid Stalker must break off door-marching to chase exposed player in corridor LOS cone');
+  assert.ok(raidStalker.y > 400, `Indoor Raid Stalker must sprint down corridor toward exposed player (y=${raidStalker.y})`);
+
+  // Closed door occlusion: player safely inside locked room -> Stalker drops chase & resumes raid
+  player.x = pRm.bed.x;
+  player.y = pRm.bed.y;
+  for (let i = 0; i < 4; i++) engine.update(0.05);
+  assert.equal(raidStalker.ambushActive, false, 'Locked room door must break indoor Stalker chase');
+
+  // 2. Indoor Raid Brute = BLIND in corridor, SOUND-ONLY reacts to corridor Sound Ripples
+  engine.zombies = [raidBrute];
+  engine.noiseRipples = [];
+  raidBrute.x = Config.CENTER_X;
+  raidBrute.y = 500;
+  raidBrute.aimAngle = -Math.PI * 0.5; // Looking North
+  raidBrute.aggroNoiseT = 0;
+  raidBrute.atkCd = 0;
+  raidBrute.atkPhase = 'idle';
+
+  // Silent exposed player stands directly in front of Brute at 75px -> BLIND Brute must not gain sound aggro
+  player.x = Config.CENTER_X;
+  player.y = 425;
+  for (let i = 0; i < 8; i++) engine.update(0.05);
+  assert.equal(raidBrute.aggroNoiseT ?? 0, 0, 'Indoor Raid Brute must ignore silent exposed player in plain sight');
+
+  // Move player West into corridor and emit Sound Ripple (e.g. gunfire/running/dodge) -> Brute breaks off to investigate!
+  player.x = Config.CENTER_X - 95;
+  player.y = 410;
+  raidBrute.x = Config.CENTER_X;
+  raidBrute.y = 500;
+  engine.emitNoiseRipple(Config.CENTER_X - 110, 410, 285, '#38bdf8', player.id);
+  for (let i = 0; i < 12; i++) engine.update(0.05);
+  assert.ok((raidBrute.aggroNoiseT ?? 0) > 0, 'Indoor Raid Brute must react to Mansion corridor Sound Ripples');
+  assert.ok(raidBrute.x < Config.CENTER_X - 10, `Indoor Raid Brute must lumber toward corridor Sound Ripple (x=${raidBrute.x})`);
+
+  // 3. Brute actively slamming a locked door ignores gunfire coming safely from behind that same intact door
+  engine.noiseRipples = [];
+  raidBrute.aggroNoiseT = 0;
+  raidBrute.atkPhase = 'idle';
+  raidBrute.x = botRm.door.outX;
+  raidBrute.y = botRm.door.outY;
+  engine.emitNoiseRipple(bot.x, bot.y, 285, '#fbbf24', bot.id);
+  engine.update(0.05);
+  assert.equal(raidBrute.aggroNoiseT ?? 0, 0, 'Door-slamming Raid Brute must ignore gunfire from safely behind that locked door');
+});
+

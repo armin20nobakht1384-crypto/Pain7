@@ -55,6 +55,8 @@ test('Monster bot enters Wounded Escape at <30% HP and heads south toward bottom
 
   const roster = GameEngine.buildRoster('survivor');
   engine.startMatch('survivor', roster);
+  engine.matchAccountLevel = 10;
+  nav.setAccountLevel(10);
   engine.phase = 'NIGHT';
 
   const m = engine.monster!;
